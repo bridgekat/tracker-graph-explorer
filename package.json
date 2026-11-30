@@ -8,7 +8,10 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build && node scripts/publish.mjs",
-    "test": "node test/math.mjs && node test/ui.mjs"
+    "test": "node test/math.mjs && node test/ui.mjs",
+    "build:atlas": "vite build -c vite.atlas.config.js",
+    "atlas": "npm run build:atlas && node --max-old-space-size=8192 scripts/build-atlas.mjs",
+    "test:atlas": "node test/atlas.mjs"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.0",
