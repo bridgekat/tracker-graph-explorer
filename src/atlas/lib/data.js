@@ -1,6 +1,7 @@
 /* The atlas data: what scripts/build-atlas.mjs wrote, read the way the page needs it.
 
-   open() reads only meta.json and points.bin.gz, which is all the first frame draws.
+   open() reads only meta.json, points.bin.gz and lines.bin.gz, which is all the first
+   frame draws.
    Everything else is fetched once, when first asked for, and kept:
      names()            every declaration id, for search, labels and the address bar
      neighbours(r)      what r uses and what uses r: one "uses" and one "used by" file
@@ -8,6 +9,8 @@
 
    Declarations are numbered in layout order, so a module's own declarations are one run
    of indexes and its whole subtree is another. */
+
+import { starRadius } from "./size.js";
 
 const gunzip = async (res) => {
   if (!res.ok) throw new Error(`${res.url}: ${res.status} ${res.statusText}`);
@@ -17,45 +20,43 @@ const gunzip = async (res) => {
 export async function open(base) {
   const root = base.endsWith("/") ? base : base + "/";
   const url = (p) => new URL(p, new URL(root, location.href)).href;
-  const [meta, pointBytes] = await Promise.all([
+  const [meta, pointBytes, lineBytes] = await Promise.all([
     fetch(url("meta.json")).then((r) => {
       if (!r.ok) throw new Error(`${r.url}: ${r.status} ${r.statusText}`);
       return r.json();
     }),
     fetch(url("points.bin.gz")).then(gunzip).then((r) => r.arrayBuffer()),
+    fetch(url("lines.bin.gz")).then(gunzip).then((r) => r.arrayBuffer()),
   ]);
-  if (meta.format !== 1) throw new Error(`unknown atlas format ${meta.format}`);
-  const n = meta.source.declarations;
-  const xy = new Uint16Array(pointBytes, 0, 2 * n);
-  const kind = new Uint8Array(pointBytes, 4 * n, n);
-  const weight = new Uint8Array(pointBytes, 5 * n, n);  /* 8·log2(1 + in-degree) */
+  if (meta.format !== 6) throw new Error(`unknown atlas format ${meta.format}`);
+  const n = meta.source.stars;
+  const size = new Uint32Array(pointBytes, 0, n);       /* the three metrics: term size, */
+  const pull = new Uint32Array(pointBytes, 4 * n, n);   /* what it gathers, or for a definition what uses it, in the river */
+  const xy = new Uint16Array(pointBytes, 8 * n, 2 * n);
+  const chars = new Uint16Array(pointBytes, 12 * n, n); /* characters of source */
+  const loc = new Uint16Array(pointBytes, 14 * n, n);   /* and lines of source */
+  const galaxy = new Uint16Array(pointBytes, 16 * n, n);
+  const kind = new Uint8Array(pointBytes, 18 * n, n);   /* 0 definition, 1 theorem, 2 axiom */
+  const weight = new Uint8Array(pointBytes, 19 * n, n); /* 8·log2(1 + in-degree) */
+  const cls = new Uint8Array(pointBytes, 20 * n, n);    /* 0 project, 1 direct, 2 indirect, 3 project outside the river */
+  const radius = Float32Array.from(size, (v, r) => starRadius(v, chars[r], loc[r]));
+  /* how far it is to the nearest brighter star, in world units */
+  const spare = Float32Array.from(new Uint8Array(pointBytes, 21 * n, n), (v) => 2 ** (v / 16) - 1);
+  const all = new Uint32Array(lineBytes);
+  const lines = all.subarray(0, 2 * meta.source.lines);   /* pairs of star indexes */
+  const current = all.subarray(2 * meta.source.lines);    /* who gathers, what, and how much flows through it */
+  /* the glow of a star, 0 to 1: the order of magnitude of its pull, against the most of its kind */
+  const most = [0, 0, 0, 0];
+  for (let r = 0; r < n; r++) if (r !== meta.main) most[kind[r]] = Math.max(most[kind[r]], pull[r]);
+  const glow = Float32Array.from(pull, (v, r) => (r === meta.main ? 1 : v && Math.log1p(v) / Math.log1p(most[kind[r]])));
 
   const M = meta.modules, mods = M.name.length;
   /* each declaration's module, from the runs */
   const moduleOf = new Uint16Array(n);
   for (let m = 0; m < mods; m++)
     if (M.own[m]) moduleOf.fill(m, M.start[m], M.start[m] + M.own[m]);
-  /* the area of a module: the ancestor that colour and grouping speak of. A package
-     whose one top module holds nearly all of it (Mathlib) is divided one level down. */
-  const depth = new Uint8Array(mods), top = new Int32Array(mods);
-  for (let m = 0; m < mods; m++) {
-    const p = M.parent[m];
-    depth[m] = p < 0 ? 0 : depth[p] + 1;
-    top[m] = p < 0 ? m : top[p];
-  }
-  const level = meta.packages.map(() => 0);
-  for (let m = 0; m < mods; m++)
-    if (M.parent[m] < 0 && M.sub[m] > 0.9 * meta.packages[M.package[m]].count) level[M.package[m]] = 1;
-  const areaOf = new Int32Array(mods);
-  /* an area is a module at its package's area level; a module above that level (the
-     `Mathlib` root itself) is its own group but not an area to colour or name */
-  const isArea = new Uint8Array(mods);
-  for (let m = 0; m < mods; m++) {
-    let a = m;
-    while (depth[a] > level[M.package[a]]) a = M.parent[a];
-    areaOf[m] = a;
-    isArea[m] = depth[m] === level[M.package[m]] && M.sub[m] > 0 ? 1 : 0;
-  }
+  /* the area of a module is the module its galaxy is named after */
+  const areaOf = Int32Array.from(M.area), galaxyOf = Int32Array.from(M.galaxy);
 
   const files = new Map();      /* path -> promise, so a file is fetched once */
   const fetched = [];           /* every on-demand path, in order: the tests read this */
@@ -108,7 +109,7 @@ export async function open(base) {
   const infoShards = new Set(meta.shards.info);
 
   return {
-    meta, n, xy, kind, weight, moduleOf, areaOf, isArea, fetched,
+    meta, n, xy, kind, weight, cls, size, pull, glow, spare, chars, loc, radius, lines, current, moduleOf, areaOf, galaxy, galaxyOf, fetched,
     packageOf: (r) => M.package[moduleOf[r]],
     /* world coordinates of a point */
     x: (r) => meta.world.x0 + (xy[2 * r] / 65535) * meta.world.span,
@@ -141,13 +142,13 @@ export function groupNeighbours(data, list, dir) {
     if (!g) by.set(a, (g = { area: a, package: M.package[a], items: [], cx: 0, cy: 0, dir }));
     g.items.push(r);
   }
-  const rankPkg = (p) => (P[p].project ? 0 : P[p].region?.type === "disk" && P[p].region.cx === 0 && P[p].region.cy === 0 ? 1 : P[p].toolchain ? 2 : 3);
+  const rankPkg = (p) => (P[p].project ? 0 : P[p].count === Math.max(...P.filter((q) => !q.project).map((q) => q.count)) ? 1 : P[p].toolchain ? 2 : 3);
   const groups = [...by.values()];
   for (const g of groups) {
     g.items.sort((a, b) => weight[a] - weight[b] || a - b);
     for (const r of g.items) { g.cx += data.x(r); g.cy += data.y(r); }
     g.cx /= g.items.length; g.cy /= g.items.length;
-    const pkg = P[g.package].toolchain ? "Lean core" : P[g.package].name;
+    const pkg = P[g.package].name;
     g.label = M.name[g.area] === pkg || M.name[g.area].toLowerCase() === pkg.toLowerCase() ? pkg : `${pkg} · ${M.name[g.area]}`;
   }
   /* within a package, the group whose rarest member is rarest comes first: that is where

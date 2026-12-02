@@ -20,8 +20,14 @@
   --color-primary-400: #5495e4;
   --color-primary-500: #2a78d6;
   --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --uses: #2978d6;
-  --used-by: #ed7333;
+  --uses: #5ca3ff;
+  --used-by: #ff709e;
+}
+
+:root.dark {
+  --plane: #05070f;
+  --paper: #0c101d;
+  --rule: #222a40;
 }
 
 
@@ -274,6 +280,97 @@ button {
 .at-row:hover,
 .at-chip:hover {
   background: var(--wash);
+}
+
+.at-scale {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-around;
+  height: 82px;
+}
+
+.at-scale div {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.at-glow {
+  position: relative;
+}
+
+.at-clip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.at-legend .at-count {
+  white-space: nowrap;
+}
+
+.at-back {
+  margin: 0 0 8px;
+}
+
+.at-about {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--ink2);
+}
+
+.at-key {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.at-key li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 4px;
+}
+
+.at-star {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px dotted var(--ink3);
+  box-sizing: border-box;
+}
+
+.at-light {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  margin: -6px -8px -6px -9px;
+}
+
+.at-ring {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0 -4px;
+  border-radius: 50%;
+  background: radial-gradient(circle, #fff 1.5px, rgba(219, 227, 242, .35) 2.5px, transparent 5px);
+  border: 1px solid rgba(219, 227, 242, .3);
+  box-sizing: border-box;
+}
+
+.at-warn {
+  color: #ff2d2d;
+}
+
+.at-part {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0 2px;
+  font-weight: 600;
 }
 
 .at-group {
