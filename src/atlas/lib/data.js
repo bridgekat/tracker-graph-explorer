@@ -6,10 +6,13 @@
      names()            every declaration id, for search, labels and the address bar
      neighbours(r)      what r uses and what uses r: one "uses" and one "used by" file
      info(r)            the export's other fields for r (plan state, metrics, doc comment)
+     ranks()            the lists of meta.ranks, each with the light and the place of every star
+     statement(r)       Lean's statement of r, and links to it, from its doc-gen4 page
 
    Declarations are numbered in layout order, so a module's own declarations are one run
    of indexes and its whole subtree is another. */
 
+import { typeset } from "../../lib/math.js";
 import { starRadius } from "./size.js";
 
 const gunzip = async (res) => {
@@ -20,18 +23,19 @@ const gunzip = async (res) => {
 export async function open(base) {
   const root = base.endsWith("/") ? base : base + "/";
   const url = (p) => new URL(p, new URL(root, location.href)).href;
-  const [meta, pointBytes, lineBytes] = await Promise.all([
+  const [meta, pointBytes, lineBytes, chainBytes] = await Promise.all([
     fetch(url("meta.json")).then((r) => {
       if (!r.ok) throw new Error(`${r.url}: ${r.status} ${r.statusText}`);
       return r.json();
     }),
     fetch(url("points.bin.gz")).then(gunzip).then((r) => r.arrayBuffer()),
     fetch(url("lines.bin.gz")).then(gunzip).then((r) => r.arrayBuffer()),
+    fetch(url("chain.bin.gz")).then(gunzip).then((r) => r.arrayBuffer()),
   ]);
-  if (meta.format !== 6) throw new Error(`unknown atlas format ${meta.format}`);
+  if (meta.format !== 7) throw new Error(`unknown atlas format ${meta.format}`);
   const n = meta.source.stars;
   const size = new Uint32Array(pointBytes, 0, n);       /* the three metrics: term size, */
-  const pull = new Uint32Array(pointBytes, 4 * n, n);   /* what it gathers, or for a definition what uses it, in the river */
+  const pull = new Uint32Array(pointBytes, 4 * n, n);   /* what it gathers, or for a definition or a library star what uses it, in the river */
   const xy = new Uint16Array(pointBytes, 8 * n, 2 * n);
   const chars = new Uint16Array(pointBytes, 12 * n, n); /* characters of source */
   const loc = new Uint16Array(pointBytes, 14 * n, n);   /* and lines of source */
@@ -47,8 +51,22 @@ export async function open(base) {
   const current = all.subarray(2 * meta.source.lines);    /* who gathers, what, and how much flows through it */
   /* the glow of a star, 0 to 1: the order of magnitude of its pull, against the most of its kind */
   const most = [0, 0, 0, 0];
-  for (let r = 0; r < n; r++) if (r !== meta.main) most[kind[r]] = Math.max(most[kind[r]], pull[r]);
-  const glow = Float32Array.from(pull, (v, r) => (r === meta.main ? 1 : v && Math.log1p(v) / Math.log1p(most[kind[r]])));
+  for (let r = 0; r < n; r++) if (cls[r] === 0 && r !== meta.main) most[kind[r]] = Math.max(most[kind[r]], pull[r]);
+  const glow = Float32Array.from(pull, (v, r) => (r === meta.main ? 1 : cls[r] === 0 && v && Math.log1p(v) / Math.log1p(most[kind[r]])));
+
+  /* The light of a library star is the cube root of its use, against the most of any. Seen by itself
+     it has that light. As dust it has a share of the light of its galaxy, which is the cube root of
+     the use of the whole galaxy, however many stars that has and however near they stand. */
+  const G = meta.galaxies, lib = new Float32Array(2 * n), level = new Float64Array(G.length);
+  {
+    const used = (r) => (cls[r] === 1 || cls[r] === 2 ? pull[r] : 0), sum = new Float64Array(G.length);
+    let top = 1;
+    for (let r = 0; r < n; r++) top = Math.max(top, used(r));
+    for (let r = 0; r < n; r++) { lib[2 * r] = Math.cbrt(used(r) / top); level[galaxy[r]] += used(r); sum[galaxy[r]] += lib[2 * r] + 0.01; }
+    const topArea = Math.max(1, ...level);
+    level.forEach((v, g) => { level[g] = Math.cbrt(v / topArea); });
+    for (let r = 0; r < n; r++) { const g = galaxy[r]; lib[2 * r + 1] = Math.min(40, (level[g] * (lib[2 * r] + 0.01) * G[g].r ** 2) / sum[g] / 17); }
+  }
 
   const M = meta.modules, mods = M.name.length;
   /* each declaration's module, from the runs */
@@ -104,17 +122,95 @@ export async function open(base) {
     return f.targets.subarray(f.offsets[i], f.offsets[i + 1]);
   };
 
+  /* The light of a list: by place, so that each time the place doubles the light falls by as much.
+     Stars with the same value share a place. All of a short list is bright. */
+  let ranksP = null;
+  const ranks = () => (ranksP ??= get("ranks.bin.gz", (r) => r.arrayBuffer()).then((bytes) => {
+    const all = new Uint32Array(bytes);
+    let at = 0;
+    const column = (count) => all.subarray(at, (at += count));
+    return meta.ranks.map((l) => {
+      const rows = column(l.total), values = column(l.total), others = l.pairs ? column(l.total) : null, next = l.next ? column(n) : null;
+      const light = new Float32Array(n), place = new Uint32Array(n), value = new Uint32Array(n);
+      const set = (r, i, p) => { place[r] = p; value[r] = values[i]; light[r] = Math.max(0.001, 1 - Math.log(p) / Math.log(Math.max(1000, l.total))); };
+      let p = 1;
+      for (let i = 0; i < l.total; i++) {
+        if (i && values[i] !== values[i - 1]) p = i + 1;
+        if (l.modules) for (let r = (l.tree ? M.subStart : M.start)[rows[i]], k = (l.tree ? M.sub : M.own)[rows[i]]; k > 0; k--) set(r++, i, p);
+        else { if (!place[rows[i]]) set(rows[i], i, p); if (others && !place[others[i]]) set(others[i], i, p); }
+      }
+      return { ...l, rows, values, others, next, light, place, value };
+    });
+  }));
+
+  /* The lines a list is about, for one of its stars, as pairs of stars. "uses" and "usedBy": to what it
+     uses, or from the river declarations that use it. "holds": from each star the main theorem needs only
+     through this one, to the next on its way here; with `library`, only the stars of the largest library.
+     `among` names the list whose stars alone count. "rests": the longest chain below it. */
+  async function linesOf(l, r) {
+    if (l.dir === "rests") { const out = []; for (let a = r; l.next[a] !== a; a = l.next[a]) out.push([a, l.next[a]]); return out; }
+    if (l.dir === "holds") {
+      const here = new Uint8Array(n), out = [];      /* 1: below r, 2: not */
+      here[r] = 1;
+      for (let s = 0; s < n; s++) {
+        const way = [];
+        let a = s;
+        while (!here[a] && l.next[a] !== a) { way.push(a); a = l.next[a]; }
+        for (const b of way) here[b] = here[a] || 2;
+        if (!here[a]) here[a] = 2;
+        for (const b of way) if (here[b] === 1 && (!l.library || M.package[moduleOf[b]] === meta.centre)) out.push([b, l.next[b]]);
+      }
+      return out;
+    }
+    const near = l.dir ? (await listOf(l.dir === "uses" ? "out" : "in", r)) : [];
+    const among = l.among && (await ranks()).find((q) => q.group === l.among[0] && q.title === l.among[1]).place;
+    return [...near].filter((v) => v !== r && (!among || among[v]) && (l.dir === "usedBy" ? cls[v] === 0 : M.package[moduleOf[v]] === meta.centre)).map((v) => [r, v]);
+  }
+
+  /* Lean's statement as doc-gen4 printed it: the page of the module holds it, and the links to the
+     names in it. A constructor or a field is inside the declaration it belongs to. The words are the doc
+     comment, which follows the header. Nothing is made up where there is none. */
+  const docs = meta.docs && new URL(meta.docs, new URL(root, location.href)).href, pages = new Map();
+  async function statement(r) {
+    if (!docs) return null;
+    const id = (await names())[r], page = docs + M.name[moduleOf[r]].split(".").map(encodeURIComponent).join("/") + ".html";
+    if (!pages.has(page)) pages.set(page, fetch(page).then(async (res) => {
+      if (!res.ok) throw new Error(`${page}: ${res.status}`);
+      return new DOMParser().parseFromString(await res.text(), "text/html");
+    }));
+    const found = { page, docs: page, source: "", html: "", part: "", words: "" }, doc = await pages.get(page).catch(() => { pages.delete(page); found.failed = true; return null; });
+    const decl = doc?.getElementById(id)?.closest(".decl");
+    if (!decl) return found;
+    found.docs = `${page}#${encodeURIComponent(id)}`;
+    found.source = decl.querySelector(".gh_link a")?.href || "";
+    if (decl.id !== id) found.part = decl.id;
+    const words = doc.createElement("div"), own = decl.id === id ? null : doc.getElementById(id);
+    if (own) words.innerHTML = own.querySelector(".structure_field_doc, .inductive_ctor_doc")?.innerHTML || "";
+    else for (let e = decl.querySelector(".decl_header")?.nextElementSibling; e && !e.matches("details, .structure_fields, .constructors"); e = e.nextElementSibling) words.append(e.cloneNode(true));
+    for (const a of words.querySelectorAll("a[href]")) a.setAttribute("href", new URL(a.getAttribute("href"), page).href);
+    typeset(words);
+    found.words = words.innerHTML;
+    const parts = [...decl.querySelectorAll(".decl_header, .structure_fields, .constructors, .equations")].map((e) => e.cloneNode(true));
+    for (const e of parts) for (const a of e.querySelectorAll("[href], [id]")) {
+      a.removeAttribute("id");
+      const href = a.getAttribute("href");
+      if (href) a.setAttribute("href", new URL(href, page).href);
+    }
+    found.html = parts.map((e) => (e.matches(".equations") ? "<h5>Equations</h5>" : "") + e.outerHTML).join("");
+    return found;
+  }
+
   let namesP = null;
   const names = () => (namesP ??= get("names.json.gz", (r) => r.json()));
   const infoShards = new Set(meta.shards.info);
 
   return {
-    meta, n, xy, kind, weight, cls, size, pull, glow, spare, chars, loc, radius, lines, current, moduleOf, areaOf, galaxy, galaxyOf, fetched,
+    chain: new Uint16Array(chainBytes), meta, n, xy, kind, weight, cls, size, pull, glow, lib, level, spare, chars, loc, radius, lines, current, moduleOf, areaOf, galaxy, galaxyOf, fetched,
     packageOf: (r) => M.package[moduleOf[r]],
     /* world coordinates of a point */
     x: (r) => meta.world.x0 + (xy[2 * r] / 65535) * meta.world.span,
     y: (r) => meta.world.y0 + (xy[2 * r + 1] / 65535) * meta.world.span,
-    names,
+    names, ranks, linesOf, statement,
     neighbours: async (r) => {
       const [uses, usedBy] = await Promise.all([listOf("out", r), listOf("in", r)]);
       return { uses, usedBy };

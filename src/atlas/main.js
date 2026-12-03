@@ -5,8 +5,5 @@ import "./atlas.css";
 import { mount } from "svelte";
 import Atlas from "./Atlas.svelte";
 
-/* a star map has one theme */
-document.documentElement.classList.add("dark");
-
 const base = new URLSearchParams(location.search).get("data") || "./";
 mount(Atlas, { target: document.getElementById("app"), props: { base } });

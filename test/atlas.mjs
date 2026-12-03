@@ -3,7 +3,8 @@
 
      node test/atlas.mjs path/to/site [screenshot-dir]
 
-   The site is served by this script, which keeps a log of every file it was asked for:
+   The site is served by this script, with the directory beside it, where the doc-gen4 pages may be
+   (`#docs` in titles.json). It keeps a log of every file it was asked for:
    that log, not the page's own account, is what says the map opened without the edges.
    The walk checks are written against the GRH workspace: riemannHypothesis →
    RiemannHypothesis → riemannZeta, then into Init, then a step into Batteries. */
@@ -11,9 +12,9 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { extname, join, normalize } from "node:path";
+import { basename, extname, join, normalize, resolve } from "node:path";
 
-const SITE = process.argv[2];
+const SITE = process.argv[2] && resolve(process.argv[2]);
 const SHOTS = process.argv[3];
 if (!SITE || !existsSync(join(SITE, "index.html"))) {
   console.error("usage: node test/atlas.mjs path/to/site [screenshot-dir]  (the site needs index.html; see npm run atlas)");
@@ -28,18 +29,17 @@ const BROWSERS = [
 const CHROME = BROWSERS.find((p) => existsSync(p));
 if (!CHROME) { console.error("no Chromium found; set BROWSER=<path>"); process.exit(2); }
 const W = 1500, H = 950;
-const FIRST_VIEW_BUDGET = 6 * 1048576;     /* page + meta + points + lines */
+const FIRST_VIEW_BUDGET = 6 * 1048576;     /* page + meta + points + lines + chains */
 const WAIT_FOR_CHROME = 60000;             /* ms; a busy CI runner can take a while */
-const OPENING = ["index.html", "meta.json", "points.bin.gz", "lines.bin.gz"];
+const OPENING = ["index.html", "meta.json", "points.bin.gz", "lines.bin.gz", "chain.bin.gz"];
 
 /* ---------- the server, and its log ---------- */
 const log = [];                    /* [path, bytes, time] */
 const TYPES = { ".html": "text/html; charset=utf-8", ".json": "application/json", ".gz": "application/octet-stream" };
 const server = createServer((req, res) => {
   const p = decodeURIComponent(req.url.split("?")[0]);
-  const rel = normalize(p === "/" ? "/index.html" : p).replace(/^\/+/, "");
-  if (rel.startsWith("..")) { res.writeHead(403); res.end(); return; }
-  const file = join(SITE, rel);
+  const path = normalize(p.endsWith("/") ? p + "index.html" : p), file = join(SITE, "..", path), here = `/${basename(SITE)}/`;
+  const rel = path.startsWith(here) ? path.slice(here.length) : path;
   if (!existsSync(file) || !statSync(file).isFile()) { res.writeHead(404); res.end("not here"); return; }
   const body = readFileSync(file);
   log.push([rel, body.length, Date.now()]);
@@ -111,7 +111,7 @@ async function clickRow(id) {
   return true;
 }
 const selected = () => evaluate("const a = window.atlas; return a && document.querySelector('#atPane .at-name')?.textContent.trim()");
-const settled = () => until("document.querySelector('#atPane') && !document.querySelector('#atPane').textContent.includes('Loading its edges')");
+const settled = () => until("document.querySelector('#atPane') && !/Loading its (edges|statement)/.test(document.querySelector('#atPane').textContent)", 30000);
 const groupLabels = (dir) => evaluate(`
   const h = [...document.querySelectorAll('#atPane h4.at-dir')].find(e => e.classList.contains(${JSON.stringify(dir)}));
   const out = [];
@@ -150,6 +150,9 @@ try {
   await send("Page.enable");
   await send("Runtime.enable");
   await send("Emulation.setDeviceMetricsOverride", { width: W, height: H, deviceScaleFactor: 1, mobile: false });
+  const system = (theme) => send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
+  await system("dark");
+  await send("Emulation.setFocusEmulationEnabled", { enabled: true });      /* a headless page has no focus */
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: "window.__errs = []; addEventListener('error', e => __errs.push(String(e.message))); "
       + "addEventListener('unhandledrejection', e => __errs.push(String(e.reason)));",
@@ -157,21 +160,21 @@ try {
 
   /* ---- opening ---- */
   const t0 = Date.now();
-  await send("Page.navigate", { url: `http://127.0.0.1:${SERVE}/index.html` });
+  await send("Page.navigate", { url: `http://127.0.0.1:${SERVE}/${basename(SITE)}/index.html` });
   const opened = await until("window.atlas && window.atlas.firstFrame");
   const firstFrame = await evaluate("return window.atlas.firstFrame");
   const msOpen = firstFrame - t0;
   /* what the server had been asked for when the page drew its first frame */
   const atOpen = log.filter(([, , at]) => at >= t0 && at <= firstFrame).map(([p]) => p);
   check("the map opens", opened, `${msOpen} ms to the first frame`);
-  check("the first frame needs only the page, meta.json, points.bin.gz and lines.bin.gz",
+  check("the first frame needs only the page, meta.json, points, lines and chains",
     atOpen.every((p) => OPENING.includes(p)), atOpen.join(", "));
   const firstBytes = log.filter(([p]) => OPENING.includes(p)).reduce((a, [, b]) => a + b, 0);
   check("and stays inside its budget", firstBytes <= FIRST_VIEW_BUDGET, `${MiB(firstBytes)} of ${MiB(FIRST_VIEW_BUDGET)}`);
   await until("!document.querySelector('.at-status')", 20000);
   const idle = fetchedSince(t0);
-  check("with the map idle, nothing but the names follows",
-    idle.filter((p) => ![...OPENING, "names.json.gz"].includes(p)).length === 0
+  check("with the map idle, nothing but the names and the rankings follows",
+    idle.filter((p) => ![...OPENING, "names.json.gz", "ranks.bin.gz"].includes(p)).length === 0
     && idle.includes("names.json.gz"), idle.join(", "));
   const points = await evaluate("return window.atlas.data.n");
   const meta = JSON.parse(readFileSync(join(SITE, "meta.json")));
@@ -203,8 +206,8 @@ try {
     const all = reach(); let same = true, of = 0;
     for (let r = 0; r < data.n; r++) if (data.cls[r] === 0 || data.cls[r] === 3) { of++; if ((data.cls[r] === 0) !== all.has(r)) same = false; }
     return { same, count: all.size, of, parts: data.meta.parts.reduce((a, p) => a + p.count, 0) };`);
-  check("the river is exactly what the main theorem uses", river.same && river.count === meta.counts.river && river.parts === river.count, `${river.count} of ${river.of} project declarations, ${meta.parts.length} parts`);
-  check("the river flows to the main theorem", meta.parts.at(-1).galaxies.at(-1) === (await evaluate("const { data } = window.atlas; return data.galaxy[data.meta.main]")));
+  check("the proof is exactly what the main theorem uses", river.same && river.count === meta.counts.river && river.parts === river.count, `${river.count} of ${river.of} project declarations, ${meta.parts.length} parts`);
+  check("the proof ends with the main theorem", meta.parts.at(-1).galaxies.at(-1) === (await evaluate("const { data } = window.atlas; return data.galaxy[data.meta.main]")));
   const proved = await evaluate("return document.querySelector('#atProved').textContent.trim()");
   check("the pane says how many declarations are not fully proved", meta.unproved.length ? proved.includes("not fully proved") : proved.startsWith("All"), proved);
   const stars = await evaluate(`const { data } = window.atlas, names = await data.names(), p = [];
@@ -235,6 +238,73 @@ try {
   await shot("02-inside-mathlib");
   await evaluate("window.atlas.map.fit(0)");
 
+  /* ---- the sky: where the libraries are, and what their titles look like ---- */
+  const G = meta.galaxies, mathlib = G.filter((g) => g.package === meta.centre), others = G.filter((g) => !g.project && g.package !== meta.centre);
+  const ring = [...others, ...meta.unused], turns = ring.map((g) => Math.atan2((g.y - meta.ring.y) / meta.ring.b, (g.x - meta.ring.x) / meta.ring.a)).sort((a, b) => a - b);
+  const widest = Math.max(...turns.map((t, i) => (i ? t - turns[i - 1] : t + 2 * Math.PI - turns.at(-1))));
+  check("every galaxy of Mathlib is inside the ring of the other libraries", mathlib.length > 15 && mathlib.every((g) => Math.hypot((g.x - meta.ring.x) / meta.ring.a, (g.y - meta.ring.y) / meta.ring.b) < 1 - g.r / meta.ring.b));
+  check("and the ring is closed", widest < Math.PI / 5, `${ring.length} on it, the widest gap is ${(widest * 180 / Math.PI).toFixed(0)}°`);
+  const dark = await evaluate(`const { data, map } = window.atlas, G = data.meta.galaxies; await new Promise((r) => setTimeout(r, 900));
+    return (Math.min(...G.filter((g) => g.project).map((g) => g.x - g.r)) - Math.max(...G.filter((g) => !g.project).map((g) => g.x + g.r))) * map.cam.k`);
+  check("dark sky of about 90 pixels parts the libraries from the proof", dark > 70 && dark < 110, `${dark.toFixed(0)} px`);
+  /* every title the map writes, with its font and colour */
+  const titles = await evaluate(`const P = CanvasRenderingContext2D.prototype, write = P.fillText, out = {}, { map, data } = window.atlas;
+    await document.fonts.ready;
+    P.fillText = function (s, ...at) { out[s] ??= [this.font, this.fillStyle]; return write.call(this, s, ...at); };
+    const wait = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50))));
+    map.dirty(); await wait();
+    const M = data.meta.modules, at = async (name) => { const m = M.name.indexOf(name); map.flyTo(M.x[m], M.y[m], 4, 0); await wait(); };
+    await at("Lib.Weil"); await at("Mathlib.NumberTheory.LSeries"); P.fillText = write; map.fit(0);
+    const loaded = ["600 20px Geist", "500 14px Geist", "400 12px Geist"].filter((f) => !document.fonts.check(f));
+    return { out, loaded, weil: data.meta.galaxies.find((g) => g.name === "Lib.Weil").title };`);
+  const look = (s) => titles.out[s] || ["", ""], rgb = (s) => (look(s)[1].match(/[0-9.]+/g) || []).map(Number);
+  check("the face of the titles is loaded", !titles.loaded.length, titles.loaded.join(", "));
+  check("every title is in Geist, and a library is heavier than a galaxy, which is heavier than a module",
+    /^600.*Geist/.test(look("GRH")[0]) && /^600.*Geist/.test(look("Mathlib")[0]) && /^500.*Geist/.test(look("Algebra")[0]) && /^500.*Geist/.test(Object.entries(titles.out).find(([s]) => titles.weil.startsWith(s))?.[1][0])
+    && Object.values(titles.out).some(([f]) => /^(400 |normal )?11.5px Geist/.test(f)) && Object.values(titles.out).every(([f]) => /Geist|Plex Mono|Plex Sans"/.test(f)), `${look("GRH")[0]}; ${look("Algebra")[0]}`);
+  check("the proof is white and Mathlib a quieter grey", Math.min(...rgb("GRH").slice(0, 3)) > 250 && Math.max(...rgb("Mathlib").slice(0, 3)) < 225, `${look("GRH")[1]}; ${look("Mathlib")[1]}`);
+
+  /* ---- the colours of the clouds, from the module names alone ---- */
+  const fam = await evaluate(`const { map, data } = window.atlas; return map.families.map((f) => ({ name: f.name, count: f.count, clouds: f.clouds.map((c) => ({ i: c.i, hue: c.lch[2], rgb: map.galaxyColor(c.i) })) }))`);
+  const flow = meta.parts.flatMap((p) => p.galaxies);
+  check("every cloud of the proof is in the family of its top module, the larger family first",
+    fam.map((f) => f.name).join() === "Lib,New" && fam[0].count > fam[1].count && fam.flatMap((f) => f.clouds).length === flow.length
+    && fam.every((f) => f.clouds.every((c) => meta.galaxies[c.i].module < 0 || meta.galaxies[c.i].name.split(".")[0] === f.name)), fam.map((f) => `${f.name} ${f.clouds.length} clouds, ${f.count}`).join("; "));
+  check("inside a family the hues follow the proof, and no two families share one",
+    fam.every((f) => f.clouds.every((c, k) => !k || (c.hue > f.clouds[k - 1].hue && flow.indexOf(c.i) > flow.indexOf(f.clouds[k - 1].i)))) && fam[0].clouds.at(-1).hue < fam[1].clouds[0].hue);
+  const hueOf = ([r, g, b]) => (Math.atan2(Math.sqrt(3) * (g - b), 2 * r - g - b) * 180 / Math.PI + 360) % 360, shown = fam.flatMap((f) => f.clouds.map((c) => hueOf(c.rgb))), part = (a, b) => shown.some((h) => (a < b ? h >= a && h < b : h >= a || h < b));
+  check("together they run through the seven colours of the visible spectrum", [[345, 15], [15, 40], [40, 65], [80, 170], [180, 212], [212, 245], [250, 300]].every(([a, b]) => part(a, b)), shown.map((h) => h.toFixed(0)).join(" "));
+
+  /* ---- light and dark ---- */
+  const theme = () => evaluate(`const s = getComputedStyle(document.body), lum = (c) => c.match(/[0-9.]+/g).slice(0, 3).reduce((a, v) => a + +v, 0) / 3;
+    return { page: lum(s.backgroundColor), text: lum(s.color), on: document.querySelector("[aria-label=Theme] .on").textContent, strip: getComputedStyle(document.querySelector(".at-ramp i")).backgroundColor }`);
+  const press = (t) => evaluate(`[...document.querySelectorAll("#atLook button")].find((b) => b.textContent === "${t}").click(); await new Promise((r) => setTimeout(r, 300))`);
+  const panel = (on) => evaluate(`if (!!document.querySelector("#atLook") !== ${on}) [...document.querySelectorAll(".at-tools button")].find((b) => b.textContent === "Appearance").click(); await new Promise((r) => setTimeout(r, 100))`);
+  await panel(true);
+  const atDark = await theme();
+  await system("light"); await sleep(300);
+  const atLight = await theme();
+  check("the page is light or dark as the system is, and follows it", atDark.page < 30 && atDark.text > 225 && atLight.page > 240 && atLight.text < 40 && atDark.on === "System" && atLight.strip !== atDark.strip, `${atDark.page.toFixed(0)} → ${atLight.page.toFixed(0)}`);
+  await shot("09-light");
+  await press("Dark");
+  const chosen = await theme();
+  await send("Page.reload"); await until("window.atlas && window.atlas.firstFrame"); await until("!document.querySelector('.at-status')", 20000);
+  await panel(true);
+  const kept = await theme();
+  check("the panel chooses one against the system, and a reload keeps it", chosen.page < 30 && kept.page < 30 && kept.on === "Dark", `${chosen.page.toFixed(0)}, ${kept.page.toFixed(0)}`);
+  await system("dark"); await press("System");
+  await press("One colour"); await press("Dark");
+  const single = await evaluate(`const { map } = window.atlas; document.querySelector("[aria-label=Violet]").click(); return map.families.flatMap((f) => f.clouds.map((c) => c.lch))`);
+  check("in one colour all clouds have its hue, from pale to deep", new Set(single.map((c) => c[2])).size === 1 && single.every((c, k) => !k || c[0] < single[k - 1][0]));
+  const seven = async () => evaluate(`const out = {}; for (const b of document.querySelectorAll(".at-hues button")) { b.click(); out[b.title] = window.atlas.map.families.flatMap((f) => f.clouds.map((c) => window.atlas.map.galaxyColor(c.i))).at(-1); } return out`);
+  const byNight = await seven(); await press("Light"); const byDay = await seven(); await press("Dark");
+  check("the single colours are the seven of the rainbow, each with a dark and a light look", Object.keys(byNight).join() === "Red,Orange,Yellow,Green,Blue,Indigo,Violet" && Object.keys(byNight).every((k) => byDay[k].reduce((x, v) => x + v, 0) < byNight[k].reduce((x, v) => x + v, 0) - 0.1)
+    && [[335, 360], [15, 35], [35, 55], [145, 175], [200, 215], [225, 245], [255, 285]].every(([lo, hi], i) => [byNight, byDay].every((s) => { const h = hueOf(Object.values(s)[i]); return h >= lo && h <= hi; })), Object.entries(byNight).map(([k, c]) => `${k} ${hueOf(c).toFixed(0)}/${hueOf(byDay[k]).toFixed(0)}`).join(", "));
+  await press("Reset");
+  check("and the reset brings the spectrum back", (await theme()).strip === atDark.strip);
+  await panel(false);
+  await evaluate("window.atlas.map.fit(0)");
+
   /* ---- search, and the first selection ---- */
   const tSel = Date.now();
   await evaluate(`const i = document.querySelector('.at-search input'); i.focus(); i.value = 'riemannHypothesis';
@@ -248,6 +318,19 @@ try {
   const onSelect = fetchedSince(tSel);
   const outs = onSelect.filter((p) => p.startsWith("out/")).length, ins = onSelect.filter((p) => p.startsWith("in/")).length;
   check("a selection fetches one 'uses' file and one 'used by' file", outs === 1 && ins === 1, onSelect.join(", "));
+  await until("document.querySelector('.at-lean')?.textContent");
+  const lean = () => evaluate(`const e = document.querySelector('.at-lean'); return { text: e?.textContent.replace(/\\s+/g, ' ').trim(), links: [...document.querySelectorAll('.at-links a')].map((a) => a.href) }`);
+  const said = await lean();
+  check("the pane shows its Lean statement", /^theorem riemannHypothesis : ?RiemannHypothesis$/.test(said.text), said.text);
+  check("and links to its documentation and its lines on GitHub", said.links.length === 2 && /#riemannHypothesis$/.test(said.links[0]) && /github\.com.*#L\d+-L\d+$/.test(said.links[1]), said.links.join(" "));
+  const words = () => evaluate("return document.querySelector('.at-words')?.textContent.trim()");
+  check("beside it, in words, stands the official doc comment", /^The Riemann Hypothesis, as stated in Mathlib/.test(await words()), await words());
+  const docs = await evaluate(`const { data } = window.atlas, names = await data.names(), of = async (n) => (await data.statement(names.indexOf(n))).words; return [await of("bernoulli'"), await of("Filter.sets")]`);
+  check("formulas in it are typeset, and a field has its own words", /class="katex/.test(docs[0]) && !/\$/.test(docs[0].replace(/<annotation.*?<\/annotation>/g, "")) && /set of sets that belong to the filter/.test(docs[1]), docs[1]);
+  const silent = await evaluate(`const { data, select } = window.atlas, l = (await data.ranks()).find((l) => /without a doc comment/.test(l.title)); await select(l.rows[0], { fly: false }); return l.rows[0]`);
+  await settled(); await until("document.querySelector('.at-words')");
+  check("where there is none, the pane says so", /has no text/.test(await words()), await words());
+  await evaluate("history.back()"); await until("document.querySelector('#atPane .at-name')?.textContent.trim() === 'riemannHypothesis'"); await settled();
   check("the address bar names it", (await evaluate("return location.hash")) === "#riemannHypothesis");
   await sleep(800);
   await shot("03-riemannHypothesis");
@@ -265,6 +348,14 @@ try {
     (await clickRow("riemannZeta")) && (await settled()) && (await selected()) === "riemannZeta");
   await sleep(800);
   await shot("04-riemannZeta");
+  await until("/^noncomputable def riemannZeta/.test(document.querySelector('.at-lean')?.textContent)");
+  const zeta = await lean();
+  check("a definition of Mathlib shows its equations too", /^noncomputable def riemannZeta .*Equations ?riemannZeta = /.test(zeta.text), zeta.text);
+  await evaluate("[...document.querySelectorAll('.at-lean a')].find((a) => a.textContent === 'HurwitzZeta.hurwitzZetaEven').click()");
+  await settled();
+  check("a name in a statement is a way to its star", (await selected()) === "HurwitzZeta.hurwitzZetaEven");
+  await evaluate("history.back()");
+  await until("document.querySelector('#atPane .at-name')?.textContent.trim() === 'riemannZeta' && document.querySelector('#atPane .at-group')");
   const leanRow = await evaluate(`
     const g = [...document.querySelectorAll('#atPane .at-group')].find(e => e.querySelector('.at-ghead span:nth-child(2)').textContent.trim().startsWith('Init'));
     return g?.querySelector('.at-row')?.textContent.trim();`);
@@ -284,6 +375,8 @@ try {
   const hub = await evaluate(`return { name: document.querySelector('#atPane .at-name').textContent.trim(),
     heads: document.querySelectorAll('#atPane .at-group').length, rows: document.querySelectorAll('#atPane .at-row').length,
     title: [...document.querySelectorAll('#atPane h4.usedBy')].map(e => e.textContent).join() }`);
+  await until("/^inductive Eq/.test(document.querySelector('.at-lean')?.textContent)");
+  check("and a declaration of Init has its statement", /^inductive Eq /.test((await lean()).text), (await lean()).text?.slice(0, 80));
   check("Eq, the most used declaration, opens in a few seconds and bundles its neighbours",
     hub.name === "Eq" && hubMs < 6000 && hub.rows < 3000, `${hubMs} ms; ${hub.title}; ${hub.heads} groups, ${hub.rows} rows drawn`);
   await sleep(900);                /* the flight to it has ended */
@@ -317,6 +410,55 @@ try {
     check("which the pane says is in Batteries", /batteries/.test(where), where);
   }
 
+  /* ---- the rankings ---- */
+  const tops = await evaluate(`const { data } = window.atlas, names = await data.names(), M = data.meta.modules;
+    return (await data.ranks()).map((l) => ({ list: l.group + ": " + l.title, total: l.total, first: l.modules ? M.name[l.rows[0]] : names[l.rows[0]], value: l.values[0],
+      sorted: l.values.every((v, i) => !i || v <= l.values[i - 1]), ten: l.modules ? [] : [...l.rows.slice(0, 10)] }));`);
+  const top = (t) => tops.find((l) => l.list.endsWith(t)) || {};
+  check("the rankings are in order", tops.length >= 15 && tops.every((l) => l.sorted), tops.map((l) => `${l.list} ${l.value}`).join("; "));
+  check("each begins as the proof is known to", [["Key theorems", /integral_forms_long$/], ["Most used definitions", /CMType$/], ["areas of Mathlib", /exists_torusModel$/], ["size: Largest proof terms", /oddClassBound$/],
+    ["Mathlib for this proof: most used: Theorems and lemmas", /^pow_zero$/], ["Mathlib for this proof: most used: Definitions", /^DFunLike\.coe$/], ["most used: Areas", /^Mathlib\.Algebra$/], ["Modules", /Algebra\.Ring\.Defs$/]].every(([t, re]) => re.test(top(t).first)));
+  const agree = await evaluate(`const { data } = window.atlas, L = await data.ranks(), by = (t) => L.find((l) => l.title === t);
+    const is = (l, f) => l.rows.every((r, i) => l.values[i] === f(r));
+    return is(by("Key theorems"), (r) => data.pull[r]) && is(by("Largest proof terms"), (r) => data.size[r]) && is(by("Longest written proofs"), (r) => data.loc[r])
+      && L.filter((l) => l.group.endsWith(": most used") && !l.modules).every((l) => is(l, (r) => data.pull[r]));`);
+  check("and their numbers are those of the stars", agree);
+  /* the lines of a list are the number it counts */
+  const counted = await evaluate(`const { data } = window.atlas, out = [];
+    for (const l of (await data.ranks()).filter((l) => l.dir)) for (const i of [0, 1, 9, 40]) {
+      const lines = await data.linesOf(l, l.rows[i]), v = l.values[i];
+      const n = /galaxies$/.test(l.title) ? new Set(lines.map(([, b]) => data.galaxy[b])).size : /areas of/.test(l.title) ? new Set(lines.map(([, b]) => data.galaxy[b])).size : lines.length;
+      if (n !== v) out.push(l.title + " " + i + ": " + n + " for " + v);
+    } return [(await data.ranks()).filter((l) => l.dir).length, out];`);
+  check("in every list that counts dependencies, the lines of a row are its number", counted[0] === 18 && !counted[1].length, `${counted[0]} lists; ${counted[1].join(", ")}`);
+  const kinds = await evaluate(`const { data } = window.atlas, names = await data.names(), out = [];
+    for (const l of (await data.ranks()).filter((l) => l.title.startsWith("Most used") && !l.modules)) for (const r of l.rows.slice(0, 10)) {
+      const s = await data.statement(r), kind = new DOMParser().parseFromString(s.html, "text/html").querySelector(".decl_kind")?.textContent;
+      if (!kind || /instance/.test(kind) || /\.to[A-Z][^.]*$/.test(names[r])) out.push(names[r] + " " + kind);
+    } return out;`);
+  check("no list of the most used begins with instances or links between structures", !kinds.length, kinds.join(", "));
+  await evaluate("const a = window.atlas; a.map.fit(0); a.openList((await a.data.ranks()).find((l) => l.dir === 'usedBy'))");
+  await until("document.querySelectorAll('.at-rank button').length === 10");
+  await sleep(900);
+  await shot("06-ranking");
+  const inkOf = () => evaluate(`const c = document.querySelector('.at-overlay'), px = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let s = 0; for (let i = 3; i < px.length; i += 4) s += px[i]; return s`);
+  const quiet = await inkOf();
+  await evaluate("document.querySelector('.at-rank button').focus()"); await sleep(1200);
+  const spoken = await inkOf();
+  await shot("06-ranking-lines");
+  await evaluate("document.activeElement.blur()"); await sleep(300);
+  check("a row reached by keyboard shows its star and lines, and leaving it takes them away", spoken > quiet * 1.02 && Math.abs((await inkOf()) / quiet - 1) < 0.005, `${quiet} → ${spoken}`);
+  check("the list says what light, size and lines mean, with a scale of sizes", await evaluate("return /light is the place.*Size is the number.*Point at a row/s.test(document.querySelector('#atPane').textContent) && document.querySelectorAll('.at-sizes i').length === 3"));
+  await evaluate("document.querySelector('.at-rank + .at-more').click()");
+  check("a list opens with ten rows, and fifty on request", await until("document.querySelectorAll('.at-rank button').length === 50", 3000));
+  await evaluate("document.querySelector('.at-rank button').click()");
+  await settled();
+  const measures = await evaluate("return [...document.querySelectorAll('.at-measures button')].map((e) => e.textContent.replace(/\\s+/g, ' ').trim())");
+  const bars = await evaluate("const L = await window.atlas.data.ranks(), r = L.find((l) => l.dir === 'usedBy').rows[0], of = L.filter((l) => l.place[r]); return [...document.querySelectorAll('.at-measures i')].every((e, k) => Math.abs(parseFloat(e.style.width) - 100 * of[k].value[r] / of[k].values[0]) < 0.01)");
+  check("and each bar is the number against the first of its list", bars);
+  check("a star says its places in the lists", measures.some((m) => / · 1 of [0-9,]+$/.test(m)), measures.join("; "));
+  await evaluate("window.atlas.openList(null)");
+
   /* ---- the look of a star, and of many: the light alone, without titles and links ---- */
   await evaluate(`window.atlas.clear(); for (const c of document.querySelectorAll('canvas')) if (!c.getContext('webgl2')) c.style.visibility = 'hidden'`);
   const light = async (name, js) => {
@@ -329,6 +471,21 @@ try {
       const px = c.getImageData(0, 0, img.width, img.height).data, at = (x, y) => { const i = 4 * (Math.round(y) * img.width + Math.round(x)); return [px[i], px[i + 1], px[i + 2]]; };
       const { data, map } = window.atlas; ${js}`);
   };
+  /* the mean light of each library area on the screen, against how much the proof uses the area */
+  await evaluate("window.atlas.map.fit(0)");
+  const areas = await light("06-areas", `const lin = (v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4);
+    return data.meta.galaxies.map((g, i) => { if (g.project || g.count < 100 || g.r * map.cam.k < 3) return null; const [x, y] = map.toScreen(g.x, g.y), R = g.r * map.cam.k; let s = 0, n = 0;
+      for (let a = -R; a <= R; a++) for (let b = -R; b <= R; b++) if (a * a + b * b <= R * R) { const p = at(x + a, y + b); s += 0.2126 * lin(p[0]) + 0.7152 * lin(p[1]) + 0.0722 * lin(p[2]); n++; } return [data.level[i], s / n, g.name]; }).filter(Boolean)`);
+  const order = (k) => { const v = areas.map((a) => a[k]); return v.map((x) => v.filter((y) => y < x).length); };
+  const [o1, o2] = [order(0), order(1)], mid = (areas.length - 1) / 2, agreement = o1.reduce((a, v, i) => a + (v - mid) * (o2[i] - mid), 0) / o1.reduce((a, v) => a + (v - mid) ** 2, 0);
+  check("from afar, the more the proof uses a library area, the brighter it is", areas.length > 12 && agreement > 0.85, `rank agreement ${agreement.toFixed(2)} of ${areas.length} areas`);
+  const one = await evaluate("const { data, map, openList } = window.atlas, l = (await data.ranks())[0]; openList(l); map.fit(0); return l.rows[0]");
+  const listed = await light("06-list-light", `const l = ${one}, [x, y] = map.toScreen(data.x(l), data.y(l)), g = data.meta.galaxies.find((g) => g.name === 'Mathlib.Algebra'), [u, v] = map.toScreen(g.x, g.y), R = g.r * map.cam.k;
+    let s = 0, n = 0; for (let a = -R; a <= R; a += 2) for (let b = -R; b <= R; b += 2) if (a * a + b * b <= R * R) { s += at(u + a, v + b)[1]; n++; } return [Math.max(...at(x, y)), s / n]`);
+  check("an open list lights the first of its stars, and the rest steps back", listed[0] > 200 && listed[1] < 40, listed.map((v) => v.toFixed(0)).join(" "));
+  await evaluate("window.atlas.openList(null); window.atlas.map.fit(0)");
+  const restored = await light("06-restored", "const g = data.meta.galaxies.find((g) => g.name === 'Mathlib.Algebra'), [u, v] = map.toScreen(g.x, g.y), R = g.r * map.cam.k; let s = 0, n = 0; for (let a = -R; a <= R; a += 2) for (let b = -R; b <= R; b += 2) if (a * a + b * b <= R * R) { s += at(u + a, v + b)[1]; n++; } return s / n");
+  check("and closing it restores the sky", restored > 2 * listed[1], `${listed[1].toFixed(0)} → ${restored.toFixed(0)}`);
   const crowd = await evaluate(`const { data, map } = window.atlas, out = [];
     map.fit(0); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); const k0 = map.cam.k;
     for (const f of [0.5, 1, 4]) {
@@ -357,19 +514,28 @@ try {
       for (let r = 0; r < data.n; r++) if (data.cls[r] === 0 && data.kind[r] !== 0 && data.glow[r] < 1.5 && data.meta.galaxies[data.galaxy[r]].part === ${p} && (b < 0 || data.glow[r] > data.glow[b])) b = r;
       window.__r = b; map.flyTo(data.x(b), data.y(b), 14 / data.radius[b], 0)`);
     tones.push(await light(`08-star-${p + 1}`, `const r = window.__r, [x, y] = map.toScreen(data.x(r), data.y(r)), R = data.radius[r] * map.cam.k;
-      const sky = [3, 6, 14], hue = ([r, g, b]) => Math.atan2(Math.sqrt(3) * (g - b), 2 * r - g - b) * 180 / Math.PI, d = 0.5 * R;
+      const sky = [11, 12, 16], hue = ([r, g, b]) => Math.atan2(Math.sqrt(3) * (g - b), 2 * r - g - b) * 180 / Math.PI, d = 0.5 * R;
       const off = Math.abs(hue(at(x + d, y + d).map((v, i) => v - sky[i])) - hue(map.galaxyColor(data.galaxy[r])));
       return [Math.min(...at(x, y)), Math.min(off, 360 - off)]`));
   }
-  check("the brightest result of every part has a white centre", tones.every(([w]) => w >= 225), tones.map(([w]) => w).join(" "));
-  check("and a glow in the hue of its part", tones.every(([, h]) => h < 15), tones.map(([, h]) => `${h.toFixed(0)}°`).join(" "));
+  check("the brightest result of every stretch of the proof has a white centre", tones.every(([w]) => w >= 225), tones.map(([w]) => w).join(" "));
+  check("and a glow in the hue of its cloud", tones.every(([, h]) => h < 15), tones.map(([, h]) => `${h.toFixed(0)}°`).join(" "));
+  /* the same sky on a light page, where light is ink */
+  await evaluate("window.atlas.map.fit(0)"); await system("light");
+  const day = await light("09-light-areas", `return data.meta.galaxies.map((g, i) => { if (g.r * map.cam.k < 3 || g.count < 100) return null; const [x, y] = map.toScreen(g.x, g.y), R = g.r * map.cam.k; let s = 0, n = 0, c = 0;
+    for (let a = -R; a <= R; a++) for (let b = -R; b <= R; b++) if (a * a + b * b <= R * R) { const p = at(x + a, y + b).map((v, k) => [251, 252, 253][k] - v); s += (p[0] + p[1] + p[2]) / 3; c += Math.max(...p) - Math.min(...p); n++; } return [data.level[i], s / n, g.project, c / n]; }).filter(Boolean)`);
+  const libs = day.filter((d) => !d[2]), own = day.filter((d) => d[2]), by = (k) => libs.map((x) => libs.filter((y) => y[k] < x[k]).length), [d1, d2] = [by(0), by(1)], m0 = (libs.length - 1) / 2;
+  const dayAgree = d1.reduce((a, v, i) => a + (v - m0) * (d2[i] - m0), 0) / d1.reduce((a, v) => a + (v - m0) ** 2, 0);
+  check("on a light page, the more the proof uses a library area, the more ink it has", dayAgree > 0.85, `rank agreement ${dayAgree.toFixed(2)}`);
+  check("where the clouds of the proof are light, and only they have colour", own.every((d) => d[1] < 90) && Math.min(...own.map((d) => d[3] / d[1])) > 1.5 * Math.max(...libs.map((d) => d[3] / d[1])), `ink ${Math.max(...own.map((d) => d[1])).toFixed(0)} of 255 at most, colour for ink ${Math.min(...own.map((d) => d[3] / d[1])).toFixed(2)} at least, of libraries ${Math.max(...libs.map((d) => d[3] / d[1])).toFixed(2)} at most`);
+  await system("dark");
   await evaluate("for (const c of document.querySelectorAll('canvas')) c.style.visibility = ''; window.atlas.map.fit(0)");
 
   /* ---- the counts, again: last, as it needs every edge file. The lines will not do: they leave
      out the shortcuts by which the proof may avoid a star ---- */
   const again = await evaluate(`const { data } = window.atlas, main = data.meta.main, uses = new Map(), C = data.current;
-    const river = []; for (let r = 0; r < data.n; r++) if (data.cls[r] === 0) river.push(r);
-    for (const r of river) uses.set(r, (await data.neighbours(r)).uses.filter((d) => data.cls[d] === 0));
+    const river = [], use = new Uint32Array(data.n); for (let r = 0; r < data.n; r++) if (data.cls[r] === 0) river.push(r);
+    for (const r of river) { const all = (await data.neighbours(r)).uses; for (const d of all) if (d !== r) use[d]++; uses.set(r, all.filter((d) => data.cls[d] === 0)); }
     const reach = (without) => { const seen = new Uint8Array(data.n), todo = [main]; seen[main] = 1; let c = 1;
       while (todo.length) for (const d of uses.get(todo.pop())) if (d !== without && !seen[d]) { seen[d] = 1; c++; todo.push(d); } return [c, seen]; };
     let exact = 0, tried = 0; const every = Math.max(1, Math.floor(C.length / 3 / 100));
@@ -379,9 +545,72 @@ try {
       if (river.length - reach(b)[0] === c && (a === main || !reach(a)[1][b]) && (data.kind[b] === 0 || data.pull[b] === c - 1)) exact++;
     }
     const users = new Map(); for (const ds of uses.values()) for (const d of ds) users.set(d, (users.get(d) || 0) + 1);
-    return { exact, tried, defs: river.every((r) => data.kind[r] !== 0 || data.pull[r] === (users.get(r) || 0)) };`);
+    return { exact, tried, libs: data.pull.every((v, r) => data.cls[r] === 0 || data.cls[r] === 3 || v === use[r]), defs: river.every((r) => data.kind[r] !== 0 || data.pull[r] === (users.get(r) || 0)) };`);
   check("what a star gathers is what the main theorem cannot reach without it: counted again for a sample", again.exact === again.tried, `${again.exact} of ${again.tried}`);
-  check("and the pull of every definition is how many stars of the river use it", again.defs);
+  check("the light of every library star counts its uses: counted again", again.libs);
+  check("and the pull of every definition is how many stars of the proof use it", again.defs);
+
+  /* ---- the shapes, flat and in 3D ---- */
+  await send("Emulation.setDeviceMetricsOverride", { width: W, height: H, deviceScaleFactor: 1, mobile: false });
+  await evaluate("window.atlas.clear(); window.atlas.map.fit(0)");
+  const shapes = [["river", "goal"], ["sea", "goal"], ["spiral", "goal"], ["nut", "goal"], ["nut", "library"]];
+  const tour = await evaluate(`const { data, map } = window.atlas, G = data.meta.galaxies, L = data.lines, flow = data.meta.parts.flatMap((p) => p.galaxies), out = [], wait = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const c = document.querySelector('.at-overlay').getContext('2d'), fill = c.fillText, wipe = c.clearRect; let boxes = [];
+    c.clearRect = function (...a) { boxes = []; wipe.apply(c, a); };
+    c.fillText = function (s, x, y) { const w = c.measureText(s).width, h = 0.36 * parseFloat(c.font.match(/([0-9.]+)px/)[1]), a = c.textAlign === 'center' ? x - w / 2 : x; boxes.push([a, y - h, a + w, y + h]); fill.call(c, s, x, y); };
+    for (const deep of [false, true]) { map.setDeep(deep, 0); for (const [s, q] of ${JSON.stringify(shapes)}) {
+      map.setShape(s, q); await wait(); await wait();
+      const f = deep ? map.form : map.flat, when = (g) => f.when(f.C[g], g); let up = 0, all = 0, near = 0;
+      for (let e = 0; e < L.length; e += 2) { const a = data.galaxy[L[e]], b = data.galaxy[L[e + 1]]; if (a !== b) { all++; if (when(a) > when(b)) up++; } }
+      for (let turn = 0; turn < (deep ? 12 : 0); turn++) { Object.assign(map.cam, map.whole({ yaw: turn * Math.PI / 6, tilt: map.form.view.tilt })); map.dirty(); await wait();
+        for (let i = 0; i < boxes.length; i++) for (let j = 0; j < i; j++) { const [p, q] = [boxes[i], boxes[j]]; if (p[0] < q[2] + 1 && q[0] < p[2] + 1 && p[1] < q[3] + 1 && q[1] < p[3] + 1) near++; } }
+      out.push({ name: (deep ? "3D " : "2D ") + s + (s === "nut" ? " " + q : ""), up: up / all, libs: G.every((g, i) => g.project || g.count <= 30 || flow.every((o) => when(i) < when(o))), near });
+    } }
+    delete c.fillText; delete c.clearRect; return out;`);
+  check("in every shape more than nine in ten lines go forward", tour.every((t) => t.up > 0.9), tour.map((t) => `${t.name} ${(100 * t.up).toFixed(1)}%`).join("; "));
+  check("and the libraries come before the whole proof", tour.every((t) => t.libs));
+  check("in 3D no two names touch, from twelve sides", tour.every((t) => !t.near), tour.filter((t) => t.near).map((t) => `${t.name} ${t.near}`).join("; "));
+  /* the work of a change is done before it, so it moves without a stop: the longest task of the page says so on any machine */
+  const moved = await evaluate(`const { map } = window.atlas, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), out = []; let from = 0;
+    for (const deep of [false, true]) { map.setDeep(deep, 0); await sleep(300); for (const [s, q] of ${JSON.stringify(shapes)}) {
+      const a = map.form; let on = true, longest = 0; const raf = window.requestAnimationFrame;
+      window.requestAnimationFrame = (f) => raf((t) => { const t0 = performance.now(); f(t); longest = Math.max(longest, performance.now() - t0); });
+      map.setShape(s, q, 1200); await sleep(1900); window.requestAnimationFrame = raf; out.push([s, longest, map.form.name === s]);
+    } } return out;`);
+  check("a change of shape has no long pause", moved.every((m) => m[2] && m[1] < (process.env.CI ? 400 : 60)), `longest step ${Math.max(...moved.map((m) => m[1])).toFixed(0)} ms`);
+  /* the sea: in each shape, flat and in 3D, it lights the clouds in order and ends with all of them */
+  const rose = await evaluate(`const { map } = window.atlas, b = document.querySelector('.at-rise'), wait = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const range = document.querySelector('.at-hint input'), set = async (v) => { range.value = v; range.dispatchEvent(new Event('input', { bubbles: true })); await wait(); };
+    for (const deep of [false, true]) { map.setDeep(deep, 0); for (const [s, q] of ${JSON.stringify(shapes)}) { map.setShape(s, q); for (const v of [0, 0.3, 0.6, 0.9, 1]) await set(v); } }
+    b.click(); await new Promise((r) => setTimeout(r, 800)); const mid = +range.value, label = b.textContent; b.click(); await wait(); return [mid, label, +range.value, b.textContent];`);
+  check("the sea rises by its button and its bar, and stops", rose[0] > 0 && rose[0] < 0.3 && rose[2] === 1 && rose[1] !== rose[3], rose.join(", "));
+
+  /* ---- fingers ---- */
+  await evaluate("window.atlas.map.setDeep(true, 0); window.atlas.map.setShape('sea')");
+  await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+  const touch = (type, pts) => send("Input.dispatchTouchEvent", { type, touchPoints: pts.map(([x, y], id) => ({ x, y, id })) });
+  const swipe = async (a, b) => { await touch("touchStart", a); for (let i = 1; i <= 8; i++) { await touch("touchMove", a.map((p, j) => p.map((v, k) => v + (b[j][k] - v) * i / 8))); await sleep(20); } await touch("touchEnd", []); await sleep(150); return evaluate("return { ...window.atlas.map.cam }"); };
+  const c0 = await evaluate("await new Promise((r) => setTimeout(r, 300)); return { ...window.atlas.map.cam }"), c1 = await swipe([[500, 500]], [[620, 500]]);
+  check("one finger turns the 3D view", Math.abs(c1.yaw - c0.yaw) > 0.4 && c1.cx === c0.cx, `${(c1.yaw - c0.yaw).toFixed(2)}`);
+  const c2 = await swipe([[450, 500], [600, 500]], [[350, 500], [700, 500]]);
+  check("two fingers zoom", c2.k > 1.8 * c1.k && Math.abs(c2.yaw - c1.yaw) < 1e-9, `×${(c2.k / c1.k).toFixed(2)}`);
+  await evaluate("window.atlas.map.setTurning(false); await new Promise((r) => setTimeout(r, 900))");
+  const c3 = await evaluate("return { ...window.atlas.map.cam }"), c4 = await swipe([[500, 500]], [[620, 500]]);
+  check("with the rotation fixed, a finger moves the view and does not turn it", c4.yaw === c3.yaw && Math.hypot(c4.cx - c3.cx, c4.cy - c3.cy) * c3.k > 60);
+  /* a few stars of the map twinkle, chosen at random from the project and the libraries */
+  const twinkled = await evaluate(`const { map, data } = window.atlas, seen = new Map(), groups = new Set(); map.fit(0);
+    for (let t = 0; t < 60; t++) { for (const e of document.querySelectorAll(".at-twinkles i")) { const r = +e.dataset.r, s = map.shown(r); seen.set(r, s && Math.hypot(s[0] - parseFloat(e.style.left), s[1] - parseFloat(e.style.top)) < 2); const p = data.packageOf(r); groups.add(data.meta.packages[p].project ? "project" : p === data.meta.centre ? "Mathlib" : "other"); } await new Promise((r) => setTimeout(r, 200)); }
+    return { stars: seen.size, onTheirStars: [...seen.values()].every(Boolean), groups: [...groups], extra: document.querySelectorAll(".at-night, .at-night i").length, inert: getComputedStyle(document.querySelector(".at-twinkles")).pointerEvents }`);
+  check("a few stars of the map twinkle, chosen at random, each on its own star", twinkled.stars >= 5 && twinkled.stars <= 20 && twinkled.onTheirStars && twinkled.groups.length >= 2 && !twinkled.extra && twinkled.inert === "none", JSON.stringify(twinkled));
+  /* the view that moves by itself */
+  const moves = await evaluate(`const { map } = window.atlas, out = [], sleep = (ms) => new Promise((r) => setTimeout(r, ms)); map.setTurning(true); map.setSelection?.(-1);
+    for (const deep of [false, true]) { map.setDeep(deep, 0); map.setDrift(false); await sleep(1700); const a = { ...map.cam }; await sleep(500); const b = { ...map.cam }; map.setDrift(true); await sleep(4000); const c = { ...map.cam }; map.setDrift(false);
+      out.push({ still: JSON.stringify(a) === JSON.stringify(b), px: Math.hypot(c.cx - b.cx, c.cy - b.cy) * c.k, yaw: c.yaw - b.yaw }); } return out`);
+  check("the view moves by itself only when asked, slowly, and turns only in 3D", moves.every((m) => m.still && m.px > 1 && m.px < 90) && moves[0].yaw === 0 && moves[1].yaw > 0.02 && moves[1].yaw < 0.3, moves.map((m) => `${m.px.toFixed(1)} px, ${m.yaw.toFixed(3)}`).join("; "));
+  const spot = await evaluate("const { map, data } = window.atlas; map.setTurning(true); map.setDeep(false, 0); map.setShape('river'); map.flyTo(data.x(data.meta.main), data.y(data.meta.main), 4, 0); await new Promise((r) => setTimeout(r, 300)); return map.star(data.meta.main).slice(0, 2)");
+  await touch("touchStart", [spot]); await touch("touchEnd", []);
+  check("and a tap selects a star", await until("document.querySelector('#atPane .at-name')?.textContent.trim() === 'riemannHypothesis'", 5000));
+  await send("Emulation.setTouchEmulationEnabled", { enabled: false });
 
   const errs = await evaluate("return window.__errs");
   check("no page errors", !errs.length, errs.join(" | "));

@@ -1,6 +1,6 @@
 /* Build the static star map of a `tracker graph --workspace --metrics` export.
 
-     node scripts/build-atlas.mjs graph.json[.gz] out-dir [titles.json] [comparator.json]
+     node scripts/build-atlas.mjs graph.json[.gz] out-dir [titles.json] [comparator.json] [declaration-data.bmp]
 
    The atlas is a directory of files that a static server can serve as they are. The page
    opens on meta.json, points.bin.gz and lines.bin.gz. Everything else is fetched when it
@@ -27,17 +27,23 @@
    is what it gathers besides itself, and that of a definition is how many river stars use it.
    Nothing here is anyone's judgement of what matters: it is all read off Lean's dependencies.
 
-   Galaxies. An area of the project or of the largest library (a module name's first two
-   parts) is a galaxy, and so is each other library. The results that gather at least half of the
-   river are a galaxy of their own, the last steps. The others of the project are put in the order
-   with the fewest dependencies against the flow, and stand along the river in that order. The order is
-   cut into five parts, each with a colour, where the parts hold together best. An area of the largest
-   library lies beside the part that uses it unusually often, if there is one, and otherwise at the
-   springs, left of the river. Inside a project galaxy, each module is a cluster and its
-   declarations are placed along their lines. A library galaxy is a spiral along which its modules
-   follow each other. Nothing is random from one run to the next, so the same export gives the
-   same picture. titles.json may give galaxies a title a reader understands:
-   { "Lib.Weil": "The Weil representation" }.
+   Galaxies. An area of the project, of the largest library or of the largest library of the Lean
+   toolchain (a module name's first two parts) is a galaxy, and so is each other library. The results
+   that gather at least half of the river are a galaxy of their own, the last steps. The others of the
+   project are put in the order with the fewest dependencies against the flow, and stand along the river
+   in that order. Of the orders that are as good, the one is taken that can be cut into five parts which
+   hold together best. The colour of a galaxy is its place in the module names (src/atlas/lib/look.js). The largest library lies together left of the river, and the other libraries are a closed ring
+   around it. Inside a project galaxy, each module is a cluster and its declarations are placed along
+   their lines. A library galaxy is a spiral along which its modules follow each other. Nothing is random
+   from one run to the next, so the same export gives the same picture. titles.json may give galaxies a
+   title a reader understands: { "Lib.Weil": "The Weil representation" }, and "#docs" the address of the
+   doc-gen4 pages, from which the page takes Lean's statements.
+
+   Use. The `use` of a library star is how many river declarations use it directly. It is its light.
+
+   Rankings. Lists of project and library declarations by one number each, with every place and not only
+   the first. "Plumbing" is left out of those about use: instances, and the links A.toB that a structure
+   or class A has to B. Their kinds come from doc-gen4's index, declaration-data.bmp, if it is given.
 
    Order. Declarations are renumbered in layout order: library, then the module tree
    depth first, then name. A module's declarations are then one run of indexes, and so is
@@ -45,12 +51,15 @@
 
    Files (all gzip, except meta.json):
      meta.json            libraries and regions, the module table, shard sizes
-     points.bin.gz        columns: size and pull u32, x and y u16, chars, lines and galaxy u16, then
+     points.bin.gz        columns: size and pull (or use) u32, x and y u16, chars, lines and galaxy u16, then
                           u8: kind, 8 log2(1 + in-degree), class (0 river, 1 direct, 2 indirect,
                           3 project outside the river), 16 log2(1 + distance to a brighter star)
      lines.bin.gz         the project lines, as pairs of u32 star indexes, and then the main
                           current: (the star that gathers, the star, how much flows through it)
      names.json.gz        the declaration ids, in layout order
+     ranks.bin.gz         u32: for each list of meta.ranks its stars (or modules) from the first place,
+                          then the value of each, and for pairs then the other star of each; with
+                          `next`, then for each star the next on the way the list is about
      out/NNN.bin.gz       what each declaration uses     } a run of `step` declarations per
      in/NNN.bin.gz        what uses each declaration     } file: per declaration, a varint
                                                            count and then varint gaps between
@@ -67,14 +76,14 @@ import { starRadius } from "../src/atlas/lib/size.js";
 
 const [src, outDir, ...given] = process.argv.slice(2);
 if (!src || !outDir) {
-  console.error("usage: node scripts/build-atlas.mjs graph.json[.gz] out-dir [titles.json] [comparator.json]");
+  console.error("usage: node scripts/build-atlas.mjs graph.json[.gz] out-dir [titles.json] [comparator.json] [declaration-data.bmp]");
   process.exit(2);
 }
 const SHARDS = 256;
 const KINDS = ["definition", "theorem", "axiom"];       /* anything else is 3 */
 const PROJECT = 0, DIRECT = 1, INDIRECT = 2, ASIDE = 3; /* classes of star; ASIDE is a project star outside the river */
 const FEWEST = 10;                                      /* river stars a galaxy has at least */
-const PARTS = 5;                                        /* parts of the river, each with its colour */
+const PARTS = 5;                                        /* parts of the river, which settle its order */
 const TAU = 2 * Math.PI;
 const t0 = Date.now();
 const log = (s) => console.log(`${((Date.now() - t0) / 1000).toFixed(1).padStart(6)}s  ${s}`);
@@ -145,21 +154,15 @@ const hash = (j, salt) => {
 const room = (i) => (starClass[i] === PROJECT ? 1.5 + 1.2 * hash(i, 3) : 1.4 + 0.9 * hash(i, 3)) * radius[i] + (starClass[i] === PROJECT ? 1.2 : 0.3);
 const roomFor = (list, fill) => Math.sqrt(list.reduce((a, i) => a + room(i) ** 2, 0) / fill);
 
-/* ---------- the project's dependencies, and the lines that say them all ---------- */
-const proj = [];                                        /* project stars */
-for (let i = 0; i < n; i++) if (starClass[i] === PROJECT) proj.push(i);
-const at = new Int32Array(n).fill(-1);
-proj.forEach((i, k) => { at[i] = k; });
-const inner = proj.map((i) => (N[i].deps || []).map((d) => at[d]).filter((d) => d >= 0));
-const depth = new Int32Array(proj.length).fill(-1);     /* the longest chain below each one */
-{
-  const seen = new Uint8Array(proj.length);
-  for (let s = 0; s < proj.length; s++) {
+/* the longest chain of dependencies below each one */
+function longest(depsOf) {
+  const depth = new Int32Array(depsOf.length).fill(-1), seen = new Uint8Array(depsOf.length);
+  for (let s = 0; s < depsOf.length; s++) {
     if (seen[s]) continue;
     const stack = [[s, 0]];
     seen[s] = 1;
     while (stack.length) {
-      const top = stack[stack.length - 1], deps = inner[top[0]];
+      const top = stack[stack.length - 1], deps = depsOf[top[0]];
       if (top[1] < deps.length) {
         const d = deps[top[1]++];
         if (!seen[d]) { seen[d] = 1; stack.push([d, 0]); }
@@ -169,7 +172,16 @@ const depth = new Int32Array(proj.length).fill(-1);     /* the longest chain bel
       }
     }
   }
+  return depth;
 }
+
+/* ---------- the project's dependencies, and the lines that say them all ---------- */
+const proj = [];                                        /* project stars */
+for (let i = 0; i < n; i++) if (starClass[i] === PROJECT) proj.push(i);
+const at = new Int32Array(n).fill(-1);
+proj.forEach((i, k) => { at[i] = k; });
+const inner = proj.map((i) => (N[i].deps || []).map((d) => at[d]).filter((d) => d >= 0));
+const depth = longest(inner);                            /* the longest chain below each one */
 /* what each one reaches, as a bitset, shallowest first; a direct dependency another one
    already reaches is left out */
 const byDepth = proj.map((_, k) => k).sort((a, b) => depth[a] - depth[b] || a - b);
@@ -203,8 +215,8 @@ const innerEdges = inner.reduce((a, d) => a + d.length, 0);
 log(`lines: ${lines.length} of ${innerEdges} project dependencies; the rest follow from them`);
 
 /* ---------- the main theorem, and the river of all it uses ---------- */
-/* titles.json and comparator.json are told apart by their keys, so either may be missing */
-const titles = Object.assign({}, ...given.map((f) => JSON.parse(readFileSync(f, "utf8"))));
+/* the three files are told apart by their keys, so any may be missing */
+const { declarations: documented, ...titles } = Object.assign({}, ...given.map((f) => JSON.parse(readFileSync(f, "utf8"))));
 const named = (id) => {
   const k = proj.findIndex((i) => N[i].id === id);
   if (k < 0) throw new Error(`the theorem ${id} is not a declaration of the project`);
@@ -246,6 +258,9 @@ const lastSteps = down.filter((k) => 2 * gathers[k] >= down.length).reverse();
 const isLast = new Set(lastSteps.map((k) => proj[k])), aside = (i) => starClass[i] === PROJECT && !inRiver[at[i]];
 /* what makes a star glow: for a result what it gathers beside itself, for a definition what uses it */
 const pull = (k) => (!inRiver[k] ? 0 : N[proj[k]].kind === "definition" ? users[k].length : gathers[k] - 1);
+/* how many river declarations use each star directly */
+const use = new Uint32Array(n);
+for (const k of down) for (const d of N[proj[k]].deps || []) if (d !== proj[k]) use[d]++;
 log(`river: ${down.length} of ${proj.length} project declarations are used by ${N[proj[main]].id}; ${lastSteps.length} last steps`);
 
 /* ---------- the module tree, per library ---------- */
@@ -272,11 +287,11 @@ const pkgCount = roots.map((r) => r.reduce((a, m) => a + weigh(m), 0));
 /* ---------- galaxies ---------- */
 const live = P.map((_, i) => i).filter((i) => i !== project && pkgCount[i] > 0)
   .sort((a, b) => pkgCount[b] - pkgCount[a]);
-const centre = live.length ? live[0] : -1;
+const centre = live.length ? live[0] : -1, core = live.find((i) => P[i].toolchain);
 const moduleAt = new Map(M.map((m, i) => [m.package + " " + m.name, i]));
 /* the module a module's galaxy is named after */
 const areaOf = M.map((m) => {
-  const parts = m.name.split("."), deep = m.package === project || m.package === centre ? 2 : 1;
+  const parts = m.name.split("."), deep = [project, centre, core].includes(m.package) ? 2 : 1;
   return moduleAt.get(m.package + " " + parts.slice(0, deep).join("."));
 });
 const order = [];                               /* layout position -> star */
@@ -392,20 +407,6 @@ galaxies.forEach((G, g) => { G.part = parts.findIndex((p) => p.includes(g)); G.p
   log(`order: ${against} of ${all2} dependencies between galaxies are against the flow; ${orders.length} orders as good, parts score ${score.toFixed(3)}`);
   parts.forEach((p, k) => log(`  part ${k + 1}: ${p.map((g) => galaxies[g].name).join(", ")}`));
 }
-/* An area of the largest library belongs to the part that uses it unusually often: at least
-   half as often again as that part uses the library. The others belong to the whole river. */
-{
-  const uses = galaxies.map(() => new Float64Array(parts.length)), total = new Float64Array(parts.length);
-  for (const k of down) for (const d of N[proj[k]].deps || []) if (N[d] && M[N[d].module].package === centre) { uses[galaxy[d]][galaxies[galaxy[proj[k]]].part]++; total[galaxies[galaxy[proj[k]]].part]++; }
-  const sumOf = (v) => v.reduce((a, b) => a + b, 0) || 1;
-  galaxies.forEach((G, g) => {
-    if (G.package !== centre) return;
-    const lift = [...uses[g]].map((u, k) => u / sumOf(uses[g]) / (total[k] / sumOf(total) || 1)), k = lift.indexOf(Math.max(...lift));
-    if (lift[k] >= 1.5) G.part = k;
-    log(`  ${G.name}: ${G.stars.length} stars, lift ${lift.map((x) => x.toFixed(1)).join(" ")}`);
-  });
-}
-
 const xs = new Float64Array(n), ys = new Float64Array(n);
 const normal = (j, salt) => Math.max(-1.9, Math.min(1.9, Math.sqrt(-2 * Math.log(1 - hash(j, salt))) * Math.cos(TAU * hash(j, salt + 50))));
 
@@ -513,11 +514,10 @@ galaxies.forEach((G, k) => {
 });
 log(`shaped ${galaxies.length} galaxies, ${links.length} pairs of project galaxies linked`);
 
-/* where the galaxies are: the project's along the river, the largest library's on its banks
-   and at its springs */
+/* where the galaxies are: the project's along the river, the largest library's together on its
+   left, and the other libraries, the unused as names, in a ring around that */
 let k0 = 0.1;                                   /* about the pixels a unit takes with the whole sky in view */
 const mine = flow.map((g) => galaxies[g]), theirs = galaxies.filter((G) => G.package === centre);
-const last = (name) => name.slice(name.lastIndexOf(".") + 1);
 const letters = (G) => (titles[G.name] || G.name).length;
 /* the middle line of the river in a W by H box, as points at even steps along it */
 const RIVER = 240;
@@ -536,7 +536,11 @@ let line = [];
 const box = (list) => ({
   x0: Math.min(...list.map((G) => G.x - G.r)), x1: Math.max(...list.map((G) => G.x + G.r)),
   y0: Math.min(...list.map((G) => G.y - G.r)), y1: Math.max(...list.map((G) => G.y + G.r)) });
-const banks = theirs.filter((G) => G.part >= 0), springs = theirs.filter((G) => G.part < 0);
+const ring = [...galaxies.filter((G) => !G.project && G.package !== centre),
+  ...P.map((p, i) => ({ name: p.name, r: 0, i })).filter((u) => u.i !== project && !pkgCount[u.i])];
+const GAP = 108;                                /* pixels of dark between the ring and the proof, of which about 90 are left once there is room round the map */
+const TALL = 2.4;                               /* how much taller than wide the ring is */
+let around = null;                              /* the ring's middle line: its centre and half axes */
 for (let pass = 0; pass < 5; pass++) {
   /* Each galaxy is a box: its disc, and under it the room its title takes when the whole sky
      is in view. It is pulled to its place along the river, on alternate sides of the middle,
@@ -545,7 +549,7 @@ for (let pass = 0; pass < 5; pass++) {
     const wide = letters(G) > 18 ? 18 * 6.6 : letters(G) * 6.6, high = 15 * Math.ceil(letters(G) / 17);
     G.hw = Math.max(G.r, wide / k0 / 2) + 4 / k0; G.up = G.r + 5 / k0; G.down = G.r + (high + 8) / k0;
   }
-  const size = (G) => 2 * G.hw * (G.up + G.down), area = mine.reduce((a, G) => a + size(G), 0), H = Math.sqrt((1.3 * area) / 0.9), W = 0.9 * H;
+  const size = (G) => 2 * G.hw * (G.up + G.down), area = mine.reduce((a, G) => a + size(G), 0), H = Math.sqrt((1.3 * area) / 0.72), W = 0.72 * H;
   line = course(W, H);
   let sum = 0;
   mine.forEach((G, k) => {
@@ -565,57 +569,45 @@ for (let pass = 0; pass < 5; pass++) {
       else { const m = (dy < 0 ? -1 : 1) * oy * 0.5; A.y -= m; B.y += m; }
     }
   }
-  /* An area of a part lies on the banks: as near to the part as there is free sky for it and
-     its title, outside the river. The largest choose first. */
-  const taken = mine.map((G) => ({ x0: G.x - G.hw, x1: G.x + G.hw, y0: G.y - G.up, y1: G.y + G.down }));
-  const inStream = (x0, y0, x1, y1) => line.some(([x, y]) => x > x0 - 30 / k0 && x < x1 + 30 / k0 && y > y0 - 30 / k0 && y < y1 + 30 / k0);
-  const mid = parts.map((p) => [0, 1].map((c) => p.reduce((a, g) => a + (c ? galaxies[g].y : galaxies[g].x), 0) / p.length)), grid = 12 / k0;
-  for (const G of [...banks].sort((a, b) => b.r - a.r || a.area - b.area)) {
-    const named = G.stars.length > 100, hw = Math.max(G.r, named ? (3.4 * last(G.name).length) / k0 : 0) + 8 / k0, up = G.r + 8 / k0, down = G.r + (named ? 24 : 8) / k0;
-    const [px, py] = mid[G.part];
-    let least = Infinity;
-    for (let gx = -70; gx <= 70; gx++) for (let gy = -70; gy <= 70; gy++) {
-      const x = px + gx * grid, y = py + gy * grid, d = Math.hypot(x - px, y - py);
-      if (d >= least || x - hw < Math.min(...taken.slice(0, mine.length).map((b) => b.x0)) - 20 / k0 || Math.abs(y) > 0.62 * H) continue;
-      if (taken.some((b) => x - hw < b.x1 && x + hw > b.x0 && y - up < b.y1 && y + down > b.y0) || inStream(x - hw, y - up, x + hw, y + down)) continue;
-      least = d; G.x = x; G.y = y;
-    }
-    if (least === Infinity) throw new Error(`no free sky for ${G.name}`);
-    taken.push({ x0: G.x - hw, x1: G.x + hw, y0: G.y - up, y1: G.y + down });
+  /* the areas of the largest library fill an upright ellipse */
+  theirs.forEach((G) => { delete G.x; delete G.y; delete G.vx; delete G.vy; });
+  forceSimulation([...theirs].sort((a, b) => b.r - a.r)).stop()
+    .force("x", forceX(0).strength(0.2)).force("y", forceY(0).strength(0.2 / TALL ** 2))
+    .force("collide", forceCollide((G) => 1.02 * G.r + (G.stars.length > 100 ? 11 : 2) / k0).iterations(4))
+    .tick(500);
+  /* and the ring stands round it, as far out as it needs to be: each galaxy or name takes its width
+     or its height of the way, whichever the way runs along, and the rest is shared out as even gaps */
+  const named = (G) => !G.stars || G.stars.length > 100 || G.package !== core;
+  let a = theirs.reduce((m, G) => Math.max(m, Math.hypot(G.x, G.y / TALL) + G.r), 0) + Math.max(0, ...ring.map((G) => G.r)) + 14 / k0;
+  for (let gap = 0, over = Infinity; over > 0.002; ) {
+    const path = Array.from({ length: 4001 }, (_, j) => [a * Math.sin((TAU * j) / 4000), -TALL * a * Math.cos((TAU * j) / 4000)]);
+    const far = [0];
+    for (let j = 1; j <= 4000; j++) far.push(far[j - 1] + Math.hypot(path[j][0] - path[j - 1][0], path[j][1] - path[j - 1][1]));
+    let s = 0, j = 0, need = 0;
+    const go = (d) => { s += d; while (j < 3999 && far[j] < s) j++; };
+    const room = (G) => {
+      const l = far[j + 1] - far[j], tx = Math.abs(path[j + 1][0] - path[j][0]) / l, ty = Math.abs(path[j + 1][1] - path[j][1]) / l;
+      const way = Math.max(2 * G.r, named(G) ? Math.min(((G.stars ? 6 : 7) * G.name.length) / k0 / (tx + 1e-6), ((G.stars ? 2 * G.r * k0 + 15 : 15) / k0) / (ty + 1e-6)) : 0);
+      need += way;
+      return way;
+    };
+    for (const G of ring) { const r = room(G) / 2; go(r + gap / 2); [G.x, G.y] = path[j]; go(r + gap / 2); }
+    over = Math.abs(need + gap * ring.length - far[4000]) / far[4000];
+    if (need + (4 / k0) * ring.length > far[4000]) { a *= 1.02; gap = 0; over = Infinity; } else gap = 0.5 * gap + 0.5 * (far[4000] - need) / ring.length;
   }
-  const b = box([...mine, ...banks]), x = b.x1 - b.x0, y = b.y1 - b.y0;
-  k0 = (k0 + Math.min(860 / x, 880 / y)) / 2;
-  log(`  title room: ${k0.toFixed(3)} pixels a unit, ${x.toFixed(0)} by ${y.toFixed(0)}`);
-}
-springs.forEach((G) => { delete G.x; delete G.y; });
-forceSimulation([...springs].sort((a, b) => b.r - a.r)).stop()
-  .force("x", forceX(0).strength(0.2)).force("y", forceY(0).strength(0.03))
-  .force("collide", forceCollide((G) => 1.02 * G.r + (G.stars.length > 100 ? 13 : 5) / k0).iterations(4))
-  .tick(500);
-/* the springs fill an upright ellipse left of the river */
-const tall = 1.9, reach = springs.reduce((a, G) => Math.max(a, Math.hypot(G.x, G.y / tall) + G.r), 0);
-{
-  const b = box([...mine, ...banks]), dx = reach + 30 / k0 - b.x0, dy = -(b.y0 + b.y1) / 2;
-  for (const G of [...mine, ...banks]) { G.x += dx; G.y += dy; }
+  around = { x: 0, y: 0, a, b: TALL * a };
+  /* the proof is right of it, at the same height */
+  const b = box(mine), dx = Math.max(...ring.map((G) => G.x + G.r)) + GAP / k0 - Math.min(...mine.map((G) => G.x - G.r)), dy = -(b.y0 + b.y1) / 2;
+  for (const G of mine) { G.x += dx; G.y += dy; }
   line = line.map(([x, y]) => [x + dx, y + dy]);
+  const all = box([...mine, ...ring]), x = all.x1 - all.x0, y = all.y1 - all.y0;
+  k0 = (k0 + Math.min(960 / x, 850 / y)) / 2;
+  log(`  title room: ${k0.toFixed(3)} pixels a unit, ${x.toFixed(0)} by ${y.toFixed(0)}, of which the proof ${(b.x1 - b.x0).toFixed(0)}`);
 }
-/* the other libraries on an arc on the far side of the springs, the unused as names */
-const unused = [];
-{
-  const ring = [...galaxies.filter((G) => !G.project && G.package !== centre),
-    ...P.map((p, i) => ({ name: p.name, r: 0, i })).filter((u) => u.i !== project && !pkgCount[u.i])];
-  const share = ring.map((G) => 2 * G.r + 70), total = share.reduce((a, b) => a + b, 0), ARC = (4 / 3) * Math.PI;
-  let a = Math.PI - ARC / 2;
-  ring.forEach((G, k) => {
-    const mid = a + (ARC * share[k]) / total / 2, d = reach + 24 + G.r + (G.stars ? 8 : 34) / k0;
-    a += (ARC * share[k]) / total;
-    G.x = d * Math.cos(mid); G.y = (d + (tall - 1) * reach) * Math.sin(mid);
-    if (!G.stars) unused.push({ name: G.name, x: G.x, y: G.y });
-  });
-}
+const unused = ring.filter((G) => !G.stars).map(({ name, x, y }) => ({ name, x, y }));
 galaxies.forEach((G) => { for (const i of G.stars) { xs[i] += G.x; ys[i] += G.y; } });
 const region = P.map((_, p) => {
-  const list = p === centre && springs.length ? springs : galaxies.filter((G) => G.package === p);
+  const list = galaxies.filter((G) => G.package === p);
   if (!list.length) return null;
   const b = box(list);
   return { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, r: Math.max(b.x1 - b.x0, b.y1 - b.y0) / 2, top: b.y0 };
@@ -681,7 +673,7 @@ for (const x of N) if (x.deps) for (const v of x.deps) indeg[v]++;
 /* The room of a star: how far it is to the nearest brighter one. The page shows a star by
    itself once that is wide enough on the screen, so the brightest come first and no two ever
    crowd. Brighter is: the main theorem, the list, a greater pull against the most of its kind
-   (a definition counts 0.6 of that, as results are the lights), the river before a library, and then the larger. */
+   (a definition counts 0.6 of that, as results are the lights), the river before a library, of a library the more used, and then the larger. */
 const spare = new Float64Array(n);
 {
   const isMain = new Set([main, ...listed].map((k) => proj[k])), most = new Map(), pulls = N.map((_, i) => (starClass[i] === PROJECT ? pull(at[i]) : 0));
@@ -691,7 +683,7 @@ const spare = new Float64Array(n);
   const grids = [];
   for (let s = 4; s < 2 * span; s *= 2) grids.push([s, new Map()]);
   const key = (s, i, a, b) => (Math.floor((xs[i] - x0) / s) + a + 1) * 1048576 + Math.floor((ys[i] - y0) / s) + b + 1;
-  for (const i of [...N.keys()].sort((a, b) => bright[b] - bright[a] || tier(a) - tier(b) || radius[b] - radius[a] || a - b)) {
+  for (const i of [...N.keys()].sort((a, b) => bright[b] - bright[a] || tier(a) - tier(b) || (tier(a) ? use[b] - use[a] : 0) || radius[b] - radius[a] || a - b)) {
     let best = Infinity;
     for (const [s, cells] of grids) {
       for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++)
@@ -706,7 +698,7 @@ const pts = Buffer.alloc(n * 22);
 for (let r = 0; r < n; r++) {
   const i = order[r], kind = KINDS.indexOf(N[i].kind);
   pts.writeUInt32LE(N[i].size || 0, 4 * r);
-  pts.writeUInt32LE(starClass[i] === PROJECT ? pull(at[i]) : 0, 4 * n + 4 * r);
+  pts.writeUInt32LE(starClass[i] === PROJECT ? pull(at[i]) : use[i], 4 * n + 4 * r);
   pts.writeUInt16LE(Math.round((xs[i] - x0) * Q), 8 * n + 4 * r);
   pts.writeUInt16LE(Math.round((ys[i] - y0) * Q), 8 * n + 4 * r + 2);
   pts.writeUInt16LE(Math.min(65535, N[i].chars || 0), 12 * n + 2 * r);
@@ -731,6 +723,121 @@ const scale = [100, 1000, 10000, 100000].map((size) => {
   return near.length ? { size, radius: +median(near).toFixed(2) } : null;
 }).filter(Boolean);
 
+/* ---------- rankings ---------- */
+/* Each is a number read off Lean's data. What it is of, and what it tells, is in its `about`.
+   `dir` says which lines of a row to show: what it uses or what uses it. */
+const ranks = [], rankColumns = [];
+let chainOf = null;
+{
+  const river = down.map((k) => proj[k]), library = order.filter((i) => M[N[i].module].package === centre);
+  const thm = (i) => N[i].kind === "theorem", def = (i) => N[i].kind === "definition";
+  const plain = (i) => {                        /* not plumbing */
+    if (!documented) return true;
+    const own = documented[N[i].id], of = documented[N[i].id.match(/^(.*)\.to[A-Z][^.]*$/)?.[1]];
+    return !!own && own.kind !== "instance" && !["structure", "class"].includes(of?.kind);
+  };
+  const add = (group, title, unit, about, rows, { next, ...rest } = {}) => {
+    rows = rows.filter((x) => x[1] > 0).sort((a, b) => b[1] - a[1] || a[0] - b[0]);
+    if (!rows.length) return;
+    ranks.push({ group, title, unit, about, total: rows.length, ...(next && { next: true }), ...rest });
+    for (const c of rows[0].keys()) rankColumns.push(Uint32Array.from(rows, (x) => x[c]));
+    if (next) rankColumns.push(next);
+  };
+  /* for each star the next one on the way that a list is about, or itself at the end of it */
+  const way = (of) => { const next = Uint32Array.from(N.keys()); for (const i of N.keys()) { const j = of(i); if (j >= 0) next[rank[i]] = rank[j]; } return next; };
+  const list = (group, title, unit, about, stars, value, dir) => add(group, title, unit, about, stars.map((i) => [rank[i], value(i)]), dir);
+  /* how many galaxies hold the stars that use each one, and how many of the largest library each one uses */
+  const usedIn = N.map(() => null), reaches = new Map();
+  for (const i of river) {
+    const theirs = new Set();
+    for (const d of N[i].deps || []) if (d !== i) { (usedIn[d] ??= new Set()).add(galaxy[i]); if (M[N[d].module].package === centre) theirs.add(galaxy[d]); }
+    reaches.set(i, theirs.size);
+  }
+  const P0 = "The proof", PL = P[centre] && P[centre].name[0].toUpperCase() + P[centre].name.slice(1);
+  list(`${P0}: importance`, "Key theorems", "declarations", "The number of other project declarations that the main goal depends on only through this theorem. Without it, the main goal would no longer depend on them. The last steps are left out, because at least half of the proof passes through each of them.", river.filter((i) => thm(i) && !isLast.has(i)), (i) => gathers[at[i]] - 1, { dir: "holds", next: way((i) => (at[i] >= 0 && gatherer[at[i]] >= 0 ? proj[gatherer[at[i]]] : -1)) });
+  list(`${P0}: importance`, "Most used theorems", "uses", "The number of declarations in the proof that use this theorem directly.", river.filter((i) => thm(i) && plain(i)), (i) => use[i], { dir: "usedBy" });
+  list(`${P0}: importance`, "Most used definitions", "uses", "The number of declarations in the proof that use this definition directly.", river.filter((i) => def(i) && plain(i)), (i) => use[i], { dir: "usedBy" });
+  list(`${P0}: links between areas`, "Used by most galaxies", "galaxies", "The number of project areas with at least one declaration that uses this theorem directly. A high number means that the theorem serves many parts of the proof.", river.filter((i) => thm(i) && plain(i)), (i) => usedIn[i]?.size || 0, { dir: "usedBy" });
+  if (PL) list(`${P0}: links between areas`, `Uses most areas of ${PL}`, "areas", `The number of ${PL} areas, such as ${PL}.Algebra, from which this theorem uses at least one declaration directly. A high number means that the theorem combines many subjects.`, river.filter(thm), (i) => reaches.get(i), { dir: "uses" });
+  const all = proj.filter(thm);
+  list(`${P0}: size`, "Largest proof terms", "term size", "The size of the proof after Lean compiles it. It is the number of distinct subterms: a part that occurs many times counts once.", all, (i) => N[i].size || 0);
+  list(`${P0}: size`, "Longest written proofs", "lines", "The number of lines of Lean source code. The statement and the proof both count.", all, (i) => N[i].lines || 0);
+  list(`${P0}: size`, "Largest compiled size per written character", "per character", "The size of the compiled proof divided by the number of characters in its source code. A high number means that automation, such as simp, produces much of the proof. Sources of 100 characters or fewer are left out.", all.filter((i) => N[i].chars > 100), (i) => Math.round((N[i].size || 0) / N[i].chars));
+  list(`${P0}: reading difficulty`, "Most facts to remember at once", "facts", "The largest number of hypotheses and named steps that a reader must remember at one point of the proof, because a later step still uses them.", all, (i) => N[i].load || 0);
+  list(`${P0}: possible improvements`, "Unused steps", "steps", "The number of named steps, such as have, that no later step of the same proof uses. It may be possible to delete them.", all, (i) => N[i].unusedSteps || 0);
+  const same = new Map();
+  for (const i of [...all, ...N.keys()]) if (N[i].statement && !(starClass[i] === PROJECT && same.get(N[i].statement)?.includes(i))) { const k = N[i].statement; if (same.has(k)) same.get(k).push(i); else same.set(k, [i]); }
+  add(`${P0}: possible improvements`, "Same statement proved twice", "characters", "Pairs of theorems with the same statement. At least one of the two is in the project. The number is the length of the shorter source code, in characters. A line joins each pair on the map.",
+    [...same.values()].filter((v) => starClass[v[0]] === PROJECT).flatMap((v) => v.slice(1).map((j) => [rank[v[0]], Math.min(N[v[0]].chars || 1, N[j].chars || 1), rank[j]])), { pairs: true });
+  list(`${P0}: possible improvements`, "Most used without a doc comment", "uses", "Declarations without a doc comment in their source code. The number is how many declarations in the proof use each one directly. The first ones gain most from a comment.", river.filter((i) => plain(i) && !N[i].desc), (i) => use[i], { dir: "usedBy" });
+  if (PL) {
+    const F = `${PL} for this proof`, USED = `${F}: most used`, BRINGS = `${F}: what it contributes`, WHERE = `${F}: where it is used`, QUALITY = `${F}: overlap with the project`;
+    const used = library.filter((i) => thm(i) && use[i]), kindOf = (i) => documented?.[N[i].id]?.kind, uses = `The number of declarations in the proof that use`;
+    /* ---- most used, down Mathlib's own tree: area, folder, module, and then each kind of declaration */
+    const under = new Map();
+    for (const i of library) if (use[i]) for (let m = N[i].module; ; m = M[m].parent) { under.set(m, (under.get(m) || 0) + use[i]); if (!Number.isInteger(M[m].parent) || M[M[m].parent].package !== centre) break; }
+    const deep = (m) => M[m].name.split(".").length, level = (d) => [...under].filter(([m]) => deep(m) === d && (d === 2 || kids[m].some((k) => sub[k]))).map(([m, c]) => [modRank[m], c]);
+    add(USED, "Areas", "uses", `The top-level areas of ${PL}, such as ${PL}.Algebra. The number is the sum of all direct uses of their declarations by the proof.`, level(2), { modules: true, tree: true });
+    add(USED, "Folders", "uses", `The folders one level below the areas, such as ${PL}.Algebra.Group. The number is the sum of all direct uses of their declarations by the proof.`, level(3), { modules: true, tree: true });
+    const ofModule = new Map();
+    for (const i of library) ofModule.set(N[i].module, (ofModule.get(N[i].module) || 0) + use[i]);
+    add(USED, "Modules", "uses", `The single files of ${PL}. The number is the sum of all direct uses of their declarations by the proof.`, [...ofModule].map(([m, c]) => [modRank[m], c]), { modules: true });
+    list(USED, "Theorems and lemmas", "uses", `${uses} this theorem or lemma directly. The two are in one list because Lean stores both as theorems.`, library.filter((i) => thm(i) && plain(i)), (i) => use[i], { dir: "usedBy" });
+    if (documented) {
+      list(USED, "Definitions", "uses", `${uses} this definition directly. Structures, classes and instances are in separate lists.`, library.filter((i) => def(i) && plain(i) && ["def", "abbrev", "definition", "opaque"].includes(kindOf(i))), (i) => use[i], { dir: "usedBy" });
+      list(USED, "Structures and classes", "uses", `${uses} this structure, class or inductive type directly. These are the kinds of mathematical objects in the proof, such as groups or fields.`, library.filter((i) => ["structure", "class", "inductive", "classInductive"].includes(kindOf(i))), (i) => use[i], { dir: "usedBy" });
+      list(USED, "Instances", "uses", `${uses} this instance directly. An instance tells Lean that an object has a structure, for example that the integers form a ring. Lean usually finds it automatically.`, library.filter((i) => kindOf(i) === "instance"), (i) => use[i], { dir: "usedBy" });
+    } else list(USED, "Definitions", "uses", `${uses} this definition directly.`, library.filter(def), (i) => use[i], { dir: "usedBy" });
+
+    /* ---- what it brings: how much more stands behind a theorem */
+    const deps = N.map((x) => x.deps || []), chain = longest(deps), byChain = [...N.keys()].sort((a, b) => chain[b] - chain[a] || a - b);
+    const reach = new Uint8Array(n), dom = new Int32Array(n).fill(-1), place = new Int32Array(n), behind = new Float64Array(n), root = proj[main];
+    /* the nearest star that every chain from the main theorem to a star goes through, as for the keystones, but for all stars */
+    reach[root] = 1;
+    const line2 = byChain.filter((i) => { if (reach[i]) for (const d of deps[i]) reach[d] = 1; return reach[i]; });
+    line2.forEach((i, k) => { place[i] = k; });
+    for (const i of line2) for (const d of deps[i]) if (d !== i) {
+      let a = i, b = dom[d] < 0 ? i : dom[d];
+      while (a !== b) { while (place[a] > place[b]) a = dom[a]; while (place[b] > place[a]) b = dom[b]; }
+      dom[d] = a;
+    }
+    for (const i of [...line2].reverse()) { if (M[N[i].module].package === centre) behind[i]++; if (i !== root) behind[dom[i]] += behind[i]; }
+    const toDom = way((i) => (i !== root && reach[i] ? dom[i] : -1));
+    list(BRINGS, `Key theorems of ${PL}`, "declarations", `Theorems of ${PL} that the proof uses directly. The number is how many other ${PL} declarations the main goal depends on only through this theorem. Without it, the proof would no longer depend on them.`, used.filter((i) => reach[i]), (i) => behind[i] - 1, { dir: "holds", library: true, next: toDom });
+    list(BRINGS, `Project theorems that add the most ${PL} dependencies`, "declarations", `Theorems of the project. The number is how many ${PL} declarations the main goal depends on only through this theorem. The last steps are left out, because at least half of the proof passes through each of them.`, river.filter((i) => thm(i) && !isLast.has(i)), (i) => behind[i], { dir: "holds", library: true, next: toDom });
+    list(BRINGS, "Theorems with the longest dependency chains", "steps", `Theorems of ${PL} that the proof uses directly. The number is the length of the longest chain of dependencies from the theorem down to a declaration that depends on nothing else. A high number means that the theorem is built on many earlier layers.`, used, (i) => chain[i], { dir: "rests", next: way((i) => (N[i].deps || []).find((d) => d !== i && chain[d] === chain[i] - 1) ?? -1) });
+    list(BRINGS, "Largest proof terms used directly", "term size", `Theorems of ${PL} that the proof uses directly. The number is the size of their compiled proof in distinct subterms. It estimates how much proof the project takes from ${PL} instead of writing it.`, used, (i) => N[i].size || 0);
+    list(BRINGS, "Longest written proofs used directly", "lines", `Theorems of ${PL} that the proof uses directly. The number is how many lines of Lean source code they have, with the statement.`, used, (i) => N[i].lines || 0);
+
+    /* ---- where it works */
+    list(WHERE, `${PL} theorems used in only one galaxy`, "uses", `Theorems of ${PL} that only one area of the project uses directly. The number is how many declarations in that area use the theorem.`, library.filter((i) => thm(i) && plain(i) && usedIn[i]?.size === 1), (i) => use[i], { dir: "usedBy" });
+    const inside = new Uint32Array(n);
+    for (const i of library) for (const d of deps[i]) if (d !== i) inside[d]++;
+    list(WHERE, `Most used inside ${PL}`, "uses", `The number of ${PL} declarations on this map that use this theorem directly. It shows which theorems are basic for ${PL} itself.`, library.filter((i) => thm(i) && plain(i)), (i) => inside[i]);
+
+    /* ---- quality of this proof, against the library */
+    add(QUALITY, `Already in ${PL}`, "characters", `Theorems of the project with the same statement as a theorem of ${PL}. The project could use the one from ${PL}. The number is the length of the project's source code, in characters. A line joins each pair on the map.`,
+      [...same.values()].flatMap((v) => { const a = v.filter((i) => starClass[i] === PROJECT), b = v.find((i) => M[N[i].module].package === centre); return b === undefined ? [] : a.map((i) => [rank[i], N[i].chars || 1, rank[b]]); }), { pairs: true });
+    const theirs = (i) => (N[i].deps || []).filter((d) => d !== i && M[N[d].module].package === centre && thm(d) && plain(d));
+    list(QUALITY, `May only restate a ${PL} theorem`, "uses", `Theorems of the project whose direct dependencies include exactly one theorem of ${PL} and nothing from the project. They may only restate that theorem. The number is how many declarations in the proof use them directly.`, river.filter((i) => thm(i) && theirs(i).length === 1 && !(N[i].deps || []).some((d) => d !== i && starClass[d] === PROJECT)), (i) => use[i], { dir: "usedBy" });
+    list(QUALITY, `Uses most theorems of ${PL}`, "theorems", `The number of different ${PL} theorems that each theorem of the project uses directly.`, river.filter(thm), (i) => theirs(i).length, { dir: "uses", among: [USED, "Theorems and lemmas"] });
+
+    /* ---- the other libraries */
+    const rest = order.filter((i) => starClass[i] !== PROJECT && M[N[i].module].package !== centre), O = "Lean core and the other libraries";
+    list(O, "Theorems and lemmas", "uses", `${uses} this theorem directly.`, rest.filter((i) => thm(i) && plain(i)), (i) => use[i], { dir: "usedBy" });
+    list(O, "Definitions", "uses", `${uses} this definition, structure or class directly.`, rest.filter((i) => def(i) && plain(i)), (i) => use[i], { dir: "usedBy" });
+
+    /* what each galaxy brings from the library: of the theorems it uses directly, those most stands behind */
+    const brought = galaxies.map(() => new Set());
+    for (const i of river) for (const d of N[i].deps || []) if (M[N[d].module].package === centre && thm(d) && reach[d]) brought[galaxy[i]].add(d);
+    galaxies.forEach((G, g) => { G.tools = [...brought[g]].filter((d) => behind[d] > 1).sort((a, b) => behind[b] - behind[a] || a - b).slice(0, 6).map((d) => [rank[d], behind[d] - 1]); });
+    chainOf = chain;
+  }
+  for (const r of ranks) log(`  ${r.group}, ${r.title}: ${r.total}`);
+}
+/* how many project theorems have a hypothesis the proof does not use, and how many are measured */
+const withUnusedHyps = proj.filter((i) => N[i].unusedHyps > 0).length, measured = proj.filter((i) => N[i].unusedHyps !== undefined).length;
+
 /* ---------- write ---------- */
 rmSync(outDir, { recursive: true, force: true });
 for (const d of ["out", "in", "info"]) mkdirSync(join(outDir, d), { recursive: true });
@@ -742,6 +849,8 @@ const put = (path, data) => {
 };
 put("points.bin.gz", pts);
 put("lines.bin.gz", pairs);
+put("chain.bin.gz", Buffer.from(Uint16Array.from(order, (i) => (chainOf ? chainOf[i] : 0)).buffer));
+put("ranks.bin.gz", Buffer.concat(rankColumns.map((c) => Buffer.from(c.buffer))));
 put("names.json.gz", Buffer.from(JSON.stringify(order.map((i) => N[i].id))));
 
 const step = Math.ceil(n / SHARDS);
@@ -769,7 +878,7 @@ function encode(lists, a, b) {
 const pad3 = (s) => String(s).padStart(3, "0");
 const shardCount = Math.ceil(n / step);
 const infoShards = [];
-const SKIP = new Set(["id", "module", "deps", "kind"]);
+const SKIP = new Set(["id", "module", "deps", "kind", "statement"]);
 for (let s = 0; s < shardCount; s++) {
   const a = s * step, b = Math.min(n, a + step);
   put(`out/${pad3(s)}.bin.gz`, encode(fwd, a, b));
@@ -785,18 +894,20 @@ for (let s = 0; s < shardCount; s++) {
 log(`wrote ${shardCount} edge files in each direction and ${infoShards.length} detail files`);
 
 const meta = {
-  format: 6,
+  format: 7,
   source: { sha256, declarations: all.length, edges: allEdges, stars: n, starEdges: E, lines: lines.length, current: current.length, projectEdges: innerEdges },
   counts: { project: counts[PROJECT], river: down.length, aside: proj.length - down.length, direct: counts[DIRECT], indirect: counts[INDIRECT], unused: all.length - n },
   world: { x0, y0, span, w: x1 - x0, h: y1 - y0, k: k0 },
   main: finals[0], finals, unproved, unused, links, scale,
   river: line.map(([x, y]) => [+x.toFixed(1), +y.toFixed(1)]),
+  docs: titles["#docs"] || "", ring: around, centre, ranks, withUnusedHyps, measured,
   parts: parts.map((p) => ({ galaxies: p, count: down.filter((k) => p.includes(galaxy[proj[k]])).length })),
   /* `about` lists the titles of a galaxy's modules, and `brightest` its results that gather most */
   galaxies: galaxies.map((G) => ({
     module: modRank[G.area] ?? -1, name: G.name, title: titles[G.name] || "", package: G.package, project: G.project, part: G.part, place: G.place,
     count: G.stars.length, x: +G.x.toFixed(2), y: +G.y.toFixed(2), r: +G.r.toFixed(2),
     about: G.project ? G.mods.map((m) => (M[m].desc || "").match(/^#\s+(.+)/)?.[1]).filter(Boolean) : [],
+    tools: G.tools || [],
     brightest: [...G.stars].sort((a, b) => (G.project ? gathers[at[b]] - gathers[at[a]] : 0) || radius[b] - radius[a] || a - b).slice(0, 8).map((i) => rank[i]),
   })),
   shards: { step, count: shardCount, info: infoShards },

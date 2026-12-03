@@ -41,3 +41,19 @@ export function math(node, token) {
   render(token);
   return { update: render };
 }
+
+// The formulas in HTML that has them as text between $ signs, as doc-gen4 writes it.
+export function typeset(root) {
+  const walk = root.ownerDocument.createTreeWalker(root, NodeFilter.SHOW_TEXT), texts = [];
+  while (walk.nextNode()) if (!walk.currentNode.parentElement.closest("code, pre")) texts.push(walk.currentNode);
+  for (const t of texts) {
+    const bits = t.data.split(/(\$\$[^$]+\$\$|\$[^$\s](?:[^$]*[^$\s])?\$)/);
+    if (bits.length < 2) continue;
+    t.replaceWith(...bits.map((s, i) => {
+      if (i % 2 === 0) return s;
+      const span = root.ownerDocument.createElement("span"), displayMode = s.startsWith("$$");
+      katex.render(displayMode ? s.slice(2, -2) : s.slice(1, -1), span, { displayMode, throwOnError: false, trust: false });
+      return span;
+    }));
+  }
+}
