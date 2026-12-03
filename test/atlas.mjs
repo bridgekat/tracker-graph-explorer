@@ -461,11 +461,13 @@ try {
 
   /* ---- the look of a star, and of many: the light alone, without titles and links ---- */
   await evaluate(`window.atlas.clear(); for (const c of document.querySelectorAll('canvas')) if (!c.getContext('webgl2')) c.style.visibility = 'hidden'`);
+  /* the light of the map itself: a star that twinkles at random would add to whichever galaxy it is in */
   const light = async (name, js) => {
     await sleep(400);
-    await evaluate("await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    await evaluate("document.querySelector('.at-twinkles').style.visibility = 'hidden'; await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))");
     await shot(name);
     const { data } = await send("Page.captureScreenshot", { format: "png" });
+    await evaluate("document.querySelector('.at-twinkles').style.visibility = ''");
     return evaluate(`const img = new Image(); img.src = 'data:image/png;base64,${data}'; await img.decode();
       const c = new OffscreenCanvas(img.width, img.height).getContext('2d'); c.drawImage(img, 0, 0);
       const px = c.getImageData(0, 0, img.width, img.height).data, at = (x, y) => { const i = 4 * (Math.round(y) * img.width + Math.round(x)); return [px[i], px[i + 1], px[i + 2]]; };
