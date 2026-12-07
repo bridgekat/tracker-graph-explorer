@@ -628,10 +628,12 @@ try {
   const c3 = await evaluate("return { ...window.atlas.map.cam }"), c4 = await swipe([[500, 500]], [[620, 500]]);
   check("with the rotation fixed, a finger moves the view and does not turn it", c4.yaw === c3.yaw && Math.hypot(c4.cx - c3.cx, c4.cy - c3.cy) * c3.k > 60);
   /* a few stars of the map twinkle, chosen at random from the project and the libraries */
-  const twinkled = await evaluate(`const { map, data } = window.atlas, seen = new Map(), groups = new Set(); map.fit(0);
-    for (let t = 0; t < 60; t++) { for (const e of document.querySelectorAll(".at-twinkles i")) { const r = +e.dataset.r, s = map.shown(r); seen.set(r, s && Math.hypot(s[0] - parseFloat(e.style.left), s[1] - parseFloat(e.style.top)) < 2); const p = data.packageOf(r); groups.add(data.meta.packages[p].project ? "project" : p === data.meta.centre ? "Mathlib" : "other"); } await new Promise((r) => setTimeout(r, 200)); }
-    return { stars: seen.size, onTheirStars: [...seen.values()].every(Boolean), groups: [...groups], extra: document.querySelectorAll(".at-night, .at-night i").length, inert: getComputedStyle(document.querySelector(".at-twinkles")).pointerEvents }`);
-  check("a few stars of the map twinkle, chosen at random, each on its own star", twinkled.stars >= 5 && twinkled.stars <= 20 && twinkled.onTheirStars && twinkled.groups.length >= 2 && !twinkled.extra && twinkled.inert === "none", JSON.stringify(twinkled));
+  /* a new twinkle starts at most once in 1.1 s, and a slow computer takes longer for the 60 looks, so the limit
+     follows the time the looks took */
+  const twinkled = await evaluate(`const { map, data } = window.atlas, seen = new Map(), groups = new Set(), t0 = performance.now(); let most = 0; map.fit(0);
+    for (let t = 0; t < 60; t++) { const now = document.querySelectorAll(".at-twinkles i"); most = Math.max(most, now.length); for (const e of now) { const r = +e.dataset.r, s = map.shown(r); seen.set(r, s && Math.hypot(s[0] - parseFloat(e.style.left), s[1] - parseFloat(e.style.top)) < 2); const p = data.packageOf(r); groups.add(data.meta.packages[p].project ? "project" : p === data.meta.centre ? "Mathlib" : "other"); } await new Promise((r) => setTimeout(r, 200)); }
+    return { stars: seen.size, ms: Math.round(performance.now() - t0), most, onTheirStars: [...seen.values()].every(Boolean), groups: [...groups], extra: document.querySelectorAll(".at-night, .at-night i").length, inert: getComputedStyle(document.querySelector(".at-twinkles")).pointerEvents }`);
+  check("a few stars of the map twinkle, chosen at random, each on its own star", twinkled.stars >= 5 && twinkled.stars <= 6 + Math.ceil(twinkled.ms / 1100) && twinkled.most <= 6 && twinkled.onTheirStars && twinkled.groups.length >= 2 && !twinkled.extra && twinkled.inert === "none", JSON.stringify(twinkled));
   /* the view that moves by itself */
   const moves = await evaluate(`const { map } = window.atlas, out = [], sleep = (ms) => new Promise((r) => setTimeout(r, ms)); map.setTurning(true); map.setSelection?.(-1);
     for (const deep of [false, true]) { map.setDeep(deep, 0); map.setDrift(false); await sleep(1700); const a = { ...map.cam }; await sleep(500); const b = { ...map.cam }; map.setDrift(true); await sleep(4000); const c = { ...map.cam }; map.setDrift(false);
