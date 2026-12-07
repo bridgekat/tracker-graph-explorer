@@ -16,28 +16,46 @@ const LIGHT = {
   gap: 0.09, weight: [0.02, -0.03, 0], spectrum: [[0.67, 0.135, 22], [0.74, 0.115, 52], [0.82, 0.105, 92], [0.73, 0.105, 150], [0.69, 0.105, 235], [0.62, 0.12, 274], [0.66, 0.13, 308]],
   dust: 0.17, libDust: 0.3, room: 13, haze: 0.5, exposure: 1.4, river: 0.022, current: 0.7,
 };
-export let LOOK = DARK;
 /* the map reads LOOK as it draws; the page around it has the same colours as CSS variables */
-/* the hues a viewer can choose for a project in one colour */
+export let LOOK = DARK;
+/* the hues a viewer can choose for a project in one colour: any hue of the spectrum, these seven at hand */
 export const HUES = { Red: 20, Orange: 50, Yellow: 92, Green: 158, Blue: 248, Indigo: 275, Violet: 300 };
-/* the pale end and the deep end of a single colour, by day or not, in OKLCH. Orange and yellow stay lighter: dark, they would be brown and olive */
-const RAMPS = {
-  Orange: { day: [[0.85, 0.07, 64], [0.62, 0.17, 47]], night: [[0.9, 0.065, 66], [0.71, 0.17, 49]] },
-  Yellow: { day: [[0.9, 0.085, 98], [0.74, 0.15, 84]], night: [[0.94, 0.06, 100], [0.82, 0.155, 88]] },
-};
-export const rampOf = (name, day) => RAMPS[name]?.[day ? "day" : "night"] || (day ? [[0.84, 0.055, HUES[name]], [0.5, 0.2, HUES[name]]] : [[0.89, 0.08, HUES[name]], [0.64, 0.2, HUES[name]]]);
-export function setLook(dark, name = null) {
-  const hue = name && HUES[name];
-  LOOK = { ...(dark ? DARK : LIGHT), hue, ramp: name && rampOf(name, !dark) };
+/* the pale end and the deep end of a single colour, by day or not, in OKLCH. Near orange and yellow both ends stay
+   lighter, by degrees: dark, they would be brown and olive. strength: 0 is grey, 1 the full colour. */
+const BASE = { day: [[0.84, 0.055], [0.5, 0.2]], night: [[0.89, 0.08], [0.64, 0.2]] };
+const WARM = [
+  { at: 50, wide: 26, day: [[0.85, 0.07], [0.62, 0.17]], night: [[0.9, 0.065], [0.71, 0.17]] },
+  { at: 92, wide: 30, day: [[0.9, 0.085], [0.74, 0.15]], night: [[0.94, 0.06], [0.82, 0.155]] },
+];
+const around = (h, at) => Math.abs(((h - at + 540) % 360) - 180);
+export function rampOf(h, day, strength = 1) {
+  const key = day ? "day" : "night";
+  let ends = BASE[key];
+  for (const w of WARM) {
+    const q = Math.max(0, 1 - around(h, w.at) / w.wide), s = q * q * (3 - 2 * q);
+    ends = ends.map((e, i) => e.map((v, j) => v + s * (w[key][i][j] - v)));
+  }
+  return ends.map(([l, c]) => [l, Math.max(0.012, c * strength), h]);
+}
+/* the colour of the buttons, tabs, links and chosen controls: one hue, light enough to read on a dark page and dark
+   enough on a light one */
+export const ACCENTS = { Starlight: [272, 1], Ice: [225, 1], Aurora: [165, 1], Ember: [48, 1], Rose: [355, 1], Graphite: [260, 0] };
+export function accentOf(h, strength, day) {
+  const c = strength * (day ? 0.15 : 0.1);
+  return { text: day ? [0.5, c, h] : [0.82, c, h], strong: day ? [0.42, c, h] : [0.9, 0.7 * c, h], wash: day ? [0.95, 0.03 * strength + 0.004, h] : [0.33, 0.045 * strength + 0.004, h] };
+}
+export function setLook(dark, one = null, accent = [272, 1]) {
+  const hue = one ? one[0] : null;
+  LOOK = { ...(dark ? DARK : LIGHT), hue, ramp: one && rampOf(one[0], !dark, one[1]) };
   /* a line of the selection keeps clear of the chosen hue */
-  if (hue !== null && Math.abs(hue - 220) < 45) LOOK.uses = dark ? "#63d69c" : "#1c8a55";
-  if (hue !== null && Math.min(Math.abs(hue - 28), 360 - Math.abs(hue - 28)) < 40) LOOK.usedBy = dark ? "#b79bff" : "#7a4fd0";
+  if (hue !== null && around(hue, 220) < 45) LOOK.uses = dark ? "#63d69c" : "#1c8a55";
+  if (hue !== null && around(hue, 28) < 40) LOOK.usedBy = dark ? "#b79bff" : "#7a4fd0";
   const root = document.documentElement;
   root.classList.toggle("dark", dark);
-  for (const [name, key] of [["plane", "plane"], ["paper", "paper"], ["rule", "rule"], ["ink", "ink"], ["ink2", "ink2"], ["ink3", "ink3"], ["uses", "uses"], ["s1", "uses"], ["used-by", "usedBy"]])
-    root.style.setProperty(`--${name}`, LOOK[key]);
+  for (const key of ["plane", "paper", "rule", "ink", "ink2", "ink3", "uses", "usedBy"]) root.style.setProperty(`--${key.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())}`, LOOK[key]);
+  LOOK.accent = accentOf(accent[0], accent[1], !dark);
+  for (const [k, v] of Object.entries(LOOK.accent)) root.style.setProperty(k === "text" ? "--accent" : `--accent-${k}`, `oklch(${v[0]} ${v[1]} ${v[2]})`);
 }
-export const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
 
 /* The colour of a project cloud, from Lean alone. Its top module is its family, and the family with more
    declarations comes first. The spectrum is shared by the families, and a

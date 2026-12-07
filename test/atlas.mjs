@@ -296,10 +296,24 @@ try {
   await press("One colour"); await press("Dark");
   const single = await evaluate(`const { map } = window.atlas; document.querySelector("[aria-label=Violet]").click(); return map.families.flatMap((f) => f.clouds.map((c) => c.lch))`);
   check("in one colour all clouds have its hue, from pale to deep", new Set(single.map((c) => c[2])).size === 1 && single.every((c, k) => !k || c[0] < single[k - 1][0]));
-  const seven = async () => evaluate(`const out = {}; for (const b of document.querySelectorAll(".at-hues button")) { b.click(); out[b.title] = window.atlas.map.families.flatMap((f) => f.clouds.map((c) => window.atlas.map.galaxyColor(c.i))).at(-1); } return out`);
+  const seven = async () => evaluate(`const out = {}; for (const b of document.querySelectorAll("[aria-label=Colour] button")) { b.click(); out[b.title] = window.atlas.map.families.flatMap((f) => f.clouds.map((c) => window.atlas.map.galaxyColor(c.i))).at(-1); } return out`);
   const byNight = await seven(); await press("Light"); const byDay = await seven(); await press("Dark");
   check("the single colours are the seven of the rainbow, each with a dark and a light look", Object.keys(byNight).join() === "Red,Orange,Yellow,Green,Blue,Indigo,Violet" && Object.keys(byNight).every((k) => byDay[k].reduce((x, v) => x + v, 0) < byNight[k].reduce((x, v) => x + v, 0) - 0.1)
     && [[335, 360], [15, 35], [35, 55], [145, 175], [200, 215], [225, 245], [255, 285]].every(([lo, hi], i) => [byNight, byDay].every((s) => { const h = hueOf(Object.values(s)[i]); return h >= lo && h <= hi; })), Object.entries(byNight).map(([k, c]) => `${k} ${hueOf(c).toFixed(0)}/${hueOf(byDay[k]).toFixed(0)}`).join(", "));
+  /* a change of colours blends from the old to the new, in OKLab, over most of a second */
+  const blend = await evaluate(`const { map } = window.atlas, at = (q) => map.families.flatMap((f) => f.clouds.map((c) => map.galaxyColor(c.i)))[0];
+    [...document.querySelectorAll("#atLook button")].find((b) => b.textContent === "Spectrum").click(); const t0 = performance.now(); await new Promise((r) => setTimeout(r, 200)); const during = map.recolouring;
+    await new Promise((r) => setTimeout(r, 1200)); return { during, after: map.recolouring, ms: performance.now() - t0 }`);
+  check("from one colour to the spectrum the colours blend, and then rest", blend.during > 0 && blend.during < 1 && blend.after === 1, JSON.stringify(blend));
+  await press("One colour");
+  /* any hue, from the slider */
+  const hue = await evaluate(`const r = document.querySelector("[aria-label=Hue]"); r.value = 180; r.dispatchEvent(new Event("input", { bubbles: true })); await new Promise((q) => setTimeout(q, 900));
+    return [document.querySelector("[aria-label=Colour]").closest(".at-pick").querySelector("em").textContent, new Set(window.atlas.map.families.flatMap((f) => f.clouds.map((c) => Math.round(c.lch[2])))).size === 1 && window.atlas.map.families[0].clouds[0].lch[2]]`);
+  check("the slider gives any hue", hue[0] === "Hue 180°" && hue[1] === 180, JSON.stringify(hue));
+  /* the accent of the controls, apart from the colours of the map */
+  const accent = await evaluate(`const css = () => getComputedStyle(document.documentElement).getPropertyValue("--accent").trim(), a = css();
+    document.querySelector("[aria-label=Accent] [aria-label=Ember]").click(); await new Promise((q) => setTimeout(q, 300)); return [a, css(), document.querySelector("[aria-label=Accent]").closest(".at-pick").querySelector("em").textContent]`);
+  check("the accent of the controls has its own colours", accent[0] !== accent[1] && / 48\)$/.test(accent[1]) && accent[2].startsWith("Ember"), accent.join(" | "));
   await press("Reset");
   check("and the reset brings the spectrum back", (await theme()).strip === atDark.strip);
   await panel(false);
@@ -364,8 +378,13 @@ try {
   await evaluate("history.back()");
   await until(`document.querySelector('#atPane .at-name')?.textContent.trim() === 'riemannZeta'`, 5000);
   check("the back button returns along the walk", (await selected()) === "riemannZeta");
-  const trail = await evaluate("return [...document.querySelectorAll('.at-trail .at-chip')].map(e => e.title)");
-  check("the trail remembers where the walk has been", trail.includes("RiemannHypothesis") && trail.includes("riemannHypothesis"), trail.join(", "));
+  const trail = await evaluate(`[...document.querySelectorAll('.at-navbtn')].find((b) => b.textContent === 'Recent').click(); await new Promise((r) => setTimeout(r, 250));
+    const out = [...document.querySelectorAll('.at-recent button')].map((e) => e.title); document.querySelector('.at-navbtn[aria-expanded=true]').click(); return out`);
+  check("the recent menu remembers where the walk has been", trail.includes("RiemannHypothesis") && trail.includes("riemannHypothesis"), trail.join(", "));
+  const back = await evaluate(`const was = document.querySelector('.at-navback').textContent.trim(); document.querySelector('.at-navback').click(); await new Promise((r) => setTimeout(r, 400));
+    return [was, document.querySelector('#atPane .at-name')?.textContent.trim()]`);
+  check("the back button at the head of the pane goes to the view before", back[0].endsWith(back[1]) && !!back[1], back.join(" → "));
+  await evaluate(`window.atlas.select(window.atlas.index.exact("riemannZeta"))`); await settled();
 
   /* ---- a hub ---- */
   const tHub = Date.now();
@@ -584,8 +603,17 @@ try {
   const rose = await evaluate(`const { map } = window.atlas, b = document.querySelector('.at-rise'), wait = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     const range = document.querySelector('.at-hint input'), set = async (v) => { range.value = v; range.dispatchEvent(new Event('input', { bubbles: true })); await wait(); };
     for (const deep of [false, true]) { map.setDeep(deep, 0); for (const [s, q] of ${JSON.stringify(shapes)}) { map.setShape(s, q); for (const v of [0, 0.3, 0.6, 0.9, 1]) await set(v); } }
-    b.click(); await new Promise((r) => setTimeout(r, 800)); const mid = +range.value, label = b.textContent; b.click(); await wait(); return [mid, label, +range.value, b.textContent];`);
-  check("the sea rises by its button and its bar, and stops", rose[0] > 0 && rose[0] < 0.3 && rose[2] === 1 && rose[1] !== rose[3], rose.join(", "));
+    const button = () => document.querySelector('.at-rise'), words = () => [...document.querySelectorAll('.at-rise')].map((e) => e.textContent).join(" / "), sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    map.setDeep(false, 0); window.atlas.choose({ shape: 'sea' }); await sleep(300);
+    const out = [words()]; button().click(); await sleep(800); out.push(+range.value, words());
+    button().click(); await wait(); out.push(words()); const paused = +range.value; await sleep(300); out.push(+range.value === paused);
+    await set(1); await sleep(200); out.push(words(), map.water.seen); await sleep(2800); out.push(map.water.seen, map.water.at);
+    [...document.querySelectorAll('.at-rise')].find((e) => e.textContent === 'Lower the sea').click(); await sleep(5000); out.push(words(), +range.value);
+    window.atlas.choose({ shape: 'river' }); await sleep(300); out.push(words()); return out;`);
+  check("the sea rises by its button, pauses, and goes on", rose[0] === "Let the sea rise" && rose[1] > 0 && rose[1] < 0.3 && rose[2] === "Pause" && rose[3] === "Continue / Lower the sea" && rose[4], JSON.stringify(rose.slice(0, 5)));
+  check("risen, it stays, and its surface fades where it is", rose[5] === "Lower the sea" && rose[6] > 0.9 && rose[7] === 0 && rose[8] === 1, JSON.stringify(rose.slice(5, 9)));
+  check("lowered, it goes back to its rest", rose[9] === "Let the sea rise" && rose[10] === 1, JSON.stringify(rose.slice(9, 11)));
+  check("in the river the water flows", rose[11] === "Let the river flow", rose[11]);
 
   /* ---- fingers ---- */
   await evaluate("window.atlas.map.setDeep(true, 0); window.atlas.map.setShape('sea')");
@@ -609,6 +637,9 @@ try {
     for (const deep of [false, true]) { map.setDeep(deep, 0); map.setDrift(false); await sleep(1700); const a = { ...map.cam }; await sleep(500); const b = { ...map.cam }; map.setDrift(true); await sleep(4000); const c = { ...map.cam }; map.setDrift(false);
       out.push({ still: JSON.stringify(a) === JSON.stringify(b), px: Math.hypot(c.cx - b.cx, c.cy - b.cy) * c.k, yaw: c.yaw - b.yaw }); } return out`);
   check("the view moves by itself only when asked, slowly, and turns only in 3D", moves.every((m) => m.still && m.px > 1 && m.px < 90) && moves[0].yaw === 0 && moves[1].yaw > 0.02 && moves[1].yaw < 0.3, moves.map((m) => `${m.px.toFixed(1)} px, ${m.yaw.toFixed(3)}`).join("; "));
+  const along = await evaluate(`const { map } = window.atlas, sleep = (ms) => new Promise((r) => setTimeout(r, ms)); map.setDeep(true, 0); map.setShape('river'); await sleep(2200);
+    map.setDrift(true); await sleep(1500); const b = { ...map.cam }; await sleep(4000); const c = { ...map.cam }; map.setDrift(false); return { px: Math.hypot(c.cx - b.cx, c.cy - b.cy) * c.k, yaw: c.yaw - b.yaw }`);
+  check("along a river the 3D view drifts with the course and does not turn", along.px > 1 && along.px < 90 && along.yaw === 0, `${along.px.toFixed(1)} px, ${along.yaw.toFixed(3)}`);
   const spot = await evaluate("const { map, data } = window.atlas; map.setTurning(true); map.setDeep(false, 0); map.setShape('river'); map.flyTo(data.x(data.meta.main), data.y(data.meta.main), 4, 0); await new Promise((r) => setTimeout(r, 300)); return map.star(data.meta.main).slice(0, 2)");
   await touch("touchStart", [spot]); await touch("touchEnd", []);
   check("and a tap selects a star", await until("document.querySelector('#atPane .at-name')?.textContent.trim() === 'riemannHypothesis'", 5000));

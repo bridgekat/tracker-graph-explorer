@@ -71,8 +71,8 @@ export const nearest = (path, c) => { let b = 0, d = Infinity; for (let i = 0; i
 function timed(s, f) {
   const own = s.G.map((g, i) => [i, g]).filter(([i]) => s.of[i].length), L = f.path ? f.path.length - 1 : 1;
   if (f.kind === "path") return { ...f, when: (p, g = -1) => (g >= 0 && !s.G[g].project ? 0.25 * s.along(g) : 0.27 + (0.73 * nearest(f.path, g >= 0 ? f.C[g] : p)) / L) };
-  const raw = f.kind === "level" ? (p) => -p[1] : (p) => (f.inside === "library" ? 1 : -1) * Math.hypot((p[0] - f.centre[0]) / 1.12, p[1]), sign = f.kind === "level" ? 1 : 1;
-  const v = own.map(([i, g]) => [raw(f.C[i]), g.r]), lo = Math.min(...v.map(([a, r]) => a - r * sign)), hi = Math.min(f.kind === "round" && f.inside !== "library" ? 0 : Infinity, Math.max(...v.map(([a, r]) => a + r)));
+  const raw = f.kind === "level" ? (p) => -p[1] : (p) => (f.inside === "library" ? 1 : -1) * Math.hypot((p[0] - f.centre[0]) / 1.12, p[1]);
+  const v = own.map(([i, g]) => [raw(f.C[i]), g.r]), lo = Math.min(...v.map(([a, r]) => a - r)), hi = Math.min(f.kind === "round" && f.inside !== "library" ? 0 : Infinity, Math.max(...v.map(([a, r]) => a + r)));
   return { ...f, when: (p) => (raw(p) - lo) / (hi - lo), level: (q) => lo + q * (hi - lo) };
 }
 

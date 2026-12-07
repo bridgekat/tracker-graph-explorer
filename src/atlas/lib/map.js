@@ -10,11 +10,54 @@
    when the camera or the selection changes. */
 
 import { source, flat, solid, streamer, nearest, arc } from "./shapes.js";
-import { LOOK, hex, families } from "./look.js";
+import { LOOK, families } from "./look.js";
+import { GLSL_LAB, between, cssColor, hex, oklch } from "./colour.js";
+import { cubicInOut, cubicOut } from "svelte/easing";
 const K_MAX = 80;
 const PICK_PX = 8;               /* how near the pointer a point has to be */
 const EDGE_CAP = 2500;           /* lines per direction; past it, bundles carry the rest */
 
+/* What the stars and the lines share: the camera, the shape, the water and the colours, and how a thing is placed on
+   the screen. Its place is first flat and then in the shape (u_deep.z between); the view turns and tilts it and sees it
+   in perspective. A thing the water has not reached is dark (wet); one under it wavers a little, slowly, as if seen
+   through it, and the light on the floor of the water passes over it (play). */
+const PLACE = `
+uniform vec2 u_origin;
+uniform float u_span;
+uniform vec2 u_c;
+uniform float u_k;
+uniform vec2 u_o;
+uniform vec2 u_view;
+uniform vec4 u_turn;            /* cos and sin of the turn and of the tilt */
+uniform vec4 u_deep;            /* the height looked at, the pixels to the viewer, how far from flat to the shape, how far the sea has lit the proof */
+uniform vec4 u_flood;           /* the water: how far along it covers, its clock, how many pixels a thing under it wavers, how much light plays there */
+uniform float u_cell;           /* the pixels of one cell of that light */
+uniform float u_change;         /* how far a change of colours has come, 0 to 1 */
+in vec3 a_p3;                   /* the place in the shape */
+in float a_when;                /* how far along the proof, 0 to 1 */
+float f, wet, under, play, seen;
+${GLSL_LAB}
+/* light on the floor of a pool: bright threads in a loose net that drifts */
+float threads(vec2 p, float t) {
+  p += 0.42 * vec2(sin(p.y * 1.7 + 0.45 * t), sin(p.x * 1.5 - 0.4 * t));
+  p += 0.22 * vec2(sin(p.y * 3.1 - 0.55 * t + 1.0), sin(p.x * 2.9 + 0.5 * t + 2.0));
+  float a = 1.0 - abs(sin(p.x * 2.1)), b = 1.0 - abs(sin(p.y * 2.1 + 1.3)), c = 1.0 - abs(sin((p.x - p.y) * 1.5 + 0.7));
+  return pow(max(a, max(b, c)), 7.0);
+}
+vec3 shaped(vec2 flat2) { return mix(vec3(flat2, -u_deep.x), a_p3 - vec3(u_c, u_deep.x), u_deep.z); }
+vec2 seenAt(vec3 q, vec2 flat2, float k, vec2 o) {
+  vec2 d = vec2(q.x * u_turn.x - q.y * u_turn.y, q.x * u_turn.y + q.y * u_turn.x);
+  float away = 1.0 - (d.y * u_turn.w + q.z * u_turn.z) * k * u_turn.w / u_deep.y;
+  f = away < 0.12 ? 0.0 : 1.0 / away;
+  wet = mix(1.0, 0.07, smoothstep(u_deep.w - 0.004, u_deep.w + 0.012, a_when));
+  under = 1.0 - smoothstep(u_flood.x - 0.004, u_flood.x + 0.012, a_when);
+  seen = 1.0 - 0.16 * under * smoothstep(0.0, 0.4, u_flood.x - a_when);
+  vec2 cell = mix(flat2 + u_c, a_p3.xy, u_deep.z) * k / u_cell;
+  float t = u_flood.y;
+  vec2 waver = vec2(sin(1.9 * cell.y + 0.75 * t) + 0.45 * sin(4.3 * cell.y - 1.05 * t), cos(1.7 * cell.x - 0.7 * t) + 0.45 * cos(3.9 * cell.x + 1.15 * t)) / 1.45;
+  play = under * u_flood.w * (0.7 * threads(cell, t) + 0.3 * threads(1.7 * cell + 3.1, 1.3 * t));
+  return vec2(d.x, d.y * u_turn.z - q.z * u_turn.w) * k * f + o + under * u_flood.z * waver;
+}`;
 /* A star is a light, not a disc: a white centre and a glow in the colour of its cloud
    that fades to nothing, both scaled by the radius its metrics give it (size.js). How bright it
    is, and how wide the halo around that, says its place in the dependencies (data.js, `glow`),
@@ -28,18 +71,13 @@ const EDGE_CAP = 2500;           /* lines per direction; past it, bundles carry 
 const VS = `#version 300 es
 in vec2 a_xy;
 in vec4 a_color;
+in vec3 a_was;                  /* the colour before a change of colours */
 in float a_class;
 in float a_radius;              /* in world units */
 in float a_glow;                /* 0 to 1, and 2 for the main theorem */
 in float a_kind;
 in vec2 a_lib;                  /* a library star: its light by itself, and as dust */
 in float a_spare;               /* to the nearest brighter star, in world units */
-uniform vec2 u_origin;
-uniform float u_span;
-uniform vec2 u_c;
-uniform float u_k;
-uniform vec2 u_o;
-uniform vec2 u_view;
 uniform float u_dpr;
 uniform float u_alpha;
 uniform float u_most;           /* the widest sprite the GPU draws */
@@ -58,23 +96,15 @@ out float v_near;
 out float v_ring;
 out float v_soft;               /* how much light the glow has */
 out vec2 v_halo;                /* its reach, in star radii, and its strength */
-uniform vec4 u_turn;            /* cos and sin of the turn and of the tilt */
-uniform vec4 u_deep;            /* the height looked at, the pixels to the viewer, how far from flat to the shape, the sea level */
-in vec3 a_p3;                   /* the place in the shape */
-in float a_when;                /* how far along, 0 to 1 */
 in vec3 a_old;                  /* where the star was before the shape changed */
 in float a_galaxy;
 uniform float u_morph;          /* how far it has come, 0 to 1 */
 uniform vec3 u_shift[CLOUDS];   /* what its cloud adds, to go round the middle of a nut */
-float f, wet;
+${PLACE}
 vec2 put(vec2 flat2, float k, vec2 o) {
-  vec3 q = mix(vec3(flat2, -u_deep.x), a_p3 - vec3(u_c, u_deep.x), u_deep.z);
+  vec3 q = shaped(flat2);
   if (u_morph < 1.0) q = mix(a_old - vec3(u_c, u_deep.x), q, u_morph) + u_shift[int(a_galaxy)];
-  vec2 d = vec2(q.x * u_turn.x - q.y * u_turn.y, q.x * u_turn.y + q.y * u_turn.x);
-  float away = 1.0 - (d.y * u_turn.w + q.z * u_turn.z) * k * u_turn.w / u_deep.y;
-  f = away < 0.12 ? 0.0 : 1.0 / away;
-  wet = mix(1.0, 0.07, smoothstep(u_deep.w - 0.004, u_deep.w + 0.012, a_when));
-  return vec2(d.x, d.y * u_turn.z - q.z * u_turn.w) * k * f + o;
+  return seenAt(q, flat2, k, o);
 }
 void main() {
   vec2 p = put(u_origin + a_xy * u_span - u_c, u_k, u_o);
@@ -93,7 +123,7 @@ void main() {
   float bright = ranked ? 0.06 + 1.6 * g * g : river ? mix((notion ? 0.22 : 0.45) + 1.2 * g * g, 0.75 + 0.4 * g, near) : off ? 0.22 : 0.07 + 2.2 * pow(a_lib.x, 1.3);
   if (day && !ranked) bright *= river ? mix(0.35 + 0.9 * g, 1.0, near) : off ? 0.4 : 1.1;
   float light = tint ? (u_tint.a < 1.0 ? mix(1.5 * thin, 1.0, alone) : 1.0) : mix(dust, bright * mix(0.5, 1.0, u_small), own) * u_alpha;
-  vec3 hue = tint ? u_tint.rgb : mix(a_color.rgb, u_silver, notion ? 0.85 * own : 0.0);
+  vec3 hue = tint ? u_tint.rgb : mix(between(a_was, a_color.rgb, u_change), u_silver, notion ? 0.85 * own : 0.0);
   v_rays = tint || notion || !river ? 0.0 : own * smoothstep(day ? 0.3 : 0.45, day ? 0.6 : 0.8, g) * u_small * u_small;
   v_near = near;
   v_ring = !ranked && a_kind < 0.5 && !tint ? smoothstep(3.0, 6.0, size / u_dpr) : 0.0;
@@ -109,7 +139,7 @@ void main() {
   v_light = pow(hue, vec3(tint ? 1.0 : 1.25)) * light * (tint ? 1.0 : 1.0 + 0.3 * own);
   v_core = mix(hue, vec3(1.0), tint ? 0.35 : 0.97 * own) * light;
   float fog = mix(1.0, clamp(f * f, 0.45, 1.15), u_turn.w);       /* what is further is fainter */
-  fog *= a_color.a * wet;      /* dark until the sea reaches it */
+  fog *= a_color.a * wet * seen * (1.0 + play);      /* dark until the sea reaches it */
   light *= fog; v_light *= fog; v_core *= fog;
   v_ink = light;
   if (day) { float deep = river && !notion ? own : 0.0; v_light = pow(hue, vec3(1.0 + 0.5 * deep)) * light; v_core = pow(hue, vec3(1.0 + 1.6 * deep)) * light; }
@@ -175,32 +205,20 @@ const LINE_VS = `#version 300 es
 in vec2 a_xy;
 in float a_ink;
 in vec4 a_tint;
+in vec3 a_tintWas;              /* the colour before a change of colours */
+uniform float u_stream;         /* how bright the streaks of the current are, while the river drifts */
 out vec3 v_tint;
-uniform vec2 u_origin;
-uniform float u_span;
-uniform vec2 u_c;
-uniform float u_k;
-uniform vec2 u_o;
-uniform vec2 u_view;
 out float v_ink;
-uniform vec4 u_turn;            /* cos and sin of the turn and of the tilt */
-uniform vec4 u_deep;            /* the height looked at, the pixels to the viewer, how far from flat to the shape, the sea level */
-in vec3 a_p3;                   /* the place in the shape */
-in float a_when;                /* how far along, 0 to 1 */
-float f, wet;
-vec2 put(vec2 flat2, float k, vec2 o) {
-  vec3 q = mix(vec3(flat2, -u_deep.x), a_p3 - vec3(u_c, u_deep.x), u_deep.z);
-  vec2 d = vec2(q.x * u_turn.x - q.y * u_turn.y, q.x * u_turn.y + q.y * u_turn.x);
-  float away = 1.0 - (d.y * u_turn.w + q.z * u_turn.z) * k * u_turn.w / u_deep.y;
-  f = away < 0.12 ? 0.0 : 1.0 / away;
-  wet = mix(1.0, 0.07, smoothstep(u_deep.w - 0.004, u_deep.w + 0.012, a_when));
-  return vec2(d.x, d.y * u_turn.z - q.z * u_turn.w) * k * f + o;
-}
+${PLACE}
+vec2 put(vec2 flat2, float k, vec2 o) { return seenAt(shaped(flat2), flat2, k, o); }
 void main() {
   vec2 p = put(u_origin + a_xy * u_span - u_c, u_k, u_o);
   gl_Position = f == 0.0 ? vec4(0.0 / 0.0) : vec4(p.x / u_view.x * 2.0 - 1.0, 1.0 - p.y / u_view.y * 2.0, 0.0, 1.0);
-  v_ink = a_ink * mix(1.0, clamp(f * f, 0.45, 1.15), u_turn.w) * wet;
-  v_tint = a_tint.rgb;
+  v_ink = a_ink * mix(1.0, clamp(f * f, 0.45, 1.15), u_turn.w) * wet * seen * (1.0 + 0.5 * play);
+  /* a streak: bright at its front, fading behind it, carried towards the main goal */
+  float ph = fract(a_when * 16.0 - u_flood.y * 0.06);
+  v_ink *= 1.0 + u_stream * smoothstep(0.0, 0.32, ph) * (1.0 - smoothstep(0.32, 0.36, ph));
+  v_tint = between(a_tintWas, a_tint.rgb, u_change);
 }`;
 const LINE_FS = `#version 300 es
 precision mediump float;
@@ -214,17 +232,6 @@ void main() { o = vec4(mix(u_line.rgb, v_tint, u_line.a), 1.0) * v_ink * u_alpha
 const lineInk = (length) => Math.max(0.05, Math.min(0.4, 7 / length)), THREAD = 0.012, AT_GATE = 0.002;
 
 /* ---------- colour ---------- */
-/* OKLCH, in which equal lightness looks equally light whatever the hue */
-export function oklch(L, C, h) {
-  while (C > 0.02 && !inScreen(L, C, h)) C -= 0.005;      /* as much colour as a screen has */
-  return linear(L, C, h).map((v) => Math.max(0, Math.min(1, v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055)));
-}
-const inScreen = (L, C, h) => linear(L, C, h).every((v) => v > -0.002 && v < 1.002);
-function linear(L, C, h) {
-  const a = C * Math.cos((h * Math.PI) / 180), b = C * Math.sin((h * Math.PI) / 180);
-  const l = (L + 0.3963 * a + 0.2158 * b) ** 3, m = (L - 0.1056 * a - 0.0639 * b) ** 3, s = (L - 0.0895 * a - 1.2915 * b) ** 3;
-  return [4.0767 * l - 3.3077 * m + 0.2310 * s, -1.2684 * l + 2.6098 * m - 0.3413 * s, -0.0042 * l - 0.7034 * m + 1.7076 * s];
-}
 /* The colour of a cloud of the project is its place in Lean's module names (look.js), and each of its
    modules is a step near it. A definition that is a star by itself has no colour. The libraries are one
    pale grey, so that only their light differs. */
@@ -251,7 +258,6 @@ export function palette(data) {
 }
 /* the radius of a star while a list is open, in pixels: its area is the number */
 export const listRadius = (value, most) => 0.4 + 5 * Math.sqrt(value / Math.max(1, most));
-export const cssColor = ([r, g, b], a = 1) => `rgba(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)},${a})`;
 
 export function createMap({ under, gl: glCanvas, overlay, data, on }) {
   const { meta, n } = data, W0 = meta.world;
@@ -259,6 +265,24 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
   if (!gl) throw new Error("This browser has no WebGL2, which the atlas needs to draw its stars.");
   const ctx = overlay.getContext("2d"), back = under.getContext("2d");
   const G = meta.galaxies;
+
+  /* ---------- motion ---------- */
+  /* where the reader asks for less motion, every change is at once */
+  const lessMotion = matchMedia("(prefers-reduced-motion: reduce)"), still = () => lessMotion.matches;
+  /* A number that eases to where it is sent, in the time given; the frames go on while it moves. */
+  const tweens = [];
+  function tween(value) {
+    let from = value, to = value, t0 = 0, ms = 0, ease = cubicOut;
+    const t = {
+      get value() { return from + (to - from) * ease(ms ? Math.min(1, (performance.now() - t0) / ms) : 1); },
+      get moving() { return ms > 0 && performance.now() - t0 < ms; },
+      go(v, time, how = cubicOut, start = t.value) { from = start; to = v; t0 = performance.now(); ms = still() ? 0 : time; ease = how; dirty(); },
+    };
+    tweens.push(t);
+    return t;
+  }
+  /* the pane's room on the right; a selection, which quiets the rest; its neighbours, which come in; a change of colours */
+  const inset = tween(0), chosen = tween(0), neighbours = tween(1), recolour = tween(1);
 
   /* ---------- GL ---------- */
   const shader = (type, src) => {
@@ -275,10 +299,10 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
     return { prog, U: Object.fromEntries(uniforms.map((u) => [u, gl.getUniformLocation(prog, u)])) };
   };
-  const CAMERA = ["u_origin", "u_span", "u_c", "u_k", "u_o", "u_view", "u_alpha", "u_turn", "u_deep"];
+  const CAMERA = ["u_origin", "u_span", "u_c", "u_k", "u_o", "u_view", "u_alpha", "u_turn", "u_deep", "u_flood", "u_cell", "u_change"];
   const CLOUDS = Math.min(150, G.length);
   const { prog, U } = program(VS.replace("CLOUDS", CLOUDS), FS, ["u_morph", "u_shift", ...CAMERA, "u_dpr", "u_most", "u_small", "u_tint", "u_rank", "u_look", "u_silver"]);
-  const line = program(LINE_VS, LINE_FS, [...CAMERA, "u_line"]);
+  const line = program(LINE_VS, LINE_FS, [...CAMERA, "u_line", "u_stream"]);
   const sky = program(SKY_VS, SKY_FS, ["u_show", "u_sky", "u_water", "u_sea"]);
   const most = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1];
   /* where half floats cannot be drawn to, the light is cut off at white instead */
@@ -306,6 +330,7 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
   };
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
+  const fill = (b, x) => { gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, x, gl.STATIC_DRAW); };
   const buffer = (bytes) => {
     const b = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, b);
@@ -356,6 +381,8 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     });
     v = 0;
     yield* ends(3, form, at3, form.axis, (p) => { lineP.set(p, 3 * v); lineWhen[1][v++] = form.when(p); });
+    /* in the river and the spiral the water flows along the course, so in 3D too a star's turn is its place along it */
+    if (name === "river" || name === "spiral") { starWhen[1] = starWhen[0]; lineWhen[1] = lineWhen[0]; }
     return { F, form, xy, starWhen, lineXy, lineP, lineWhen, spots, bows: bows(F.C) };
   }
   /* each link bows to the side, and as far, as keeps it clearest of the other galaxies */
@@ -417,6 +444,8 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
   attrib(prog, "a_xy", 2, gl.UNSIGNED_SHORT, true, 0, 0);
   const colorBuf = buffer(colors.colors);
   attrib(prog, "a_color", 4, gl.UNSIGNED_BYTE, true, 0, 0);
+  const colorWasBuf = buffer(colors.colors); attrib(prog, "a_was", 4, gl.UNSIGNED_BYTE, true, 0, 0);
+  let lastTints = null, tintWasBuf = null;      /* the colours of the lines, and their buffer for before a change */
   /* the other theorems of the list shine too, though the main theorem does not use them */
   const listed = new Set(meta.finals);
   buffer(data.cls.map((c, r) => (listed.has(r) ? 0 : c)));
@@ -463,11 +492,12 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     };
     const bufs = { xy: buffer(made.lineXy) }; attrib(line.prog, "a_xy", 2, gl.UNSIGNED_SHORT, true, 0, 0);
     buffer(ink); attrib(line.prog, "a_ink", 1, gl.FLOAT, false, 0, 0);
-    const tintBuf = buffer(tints()); attrib(line.prog, "a_tint", 4, gl.UNSIGNED_BYTE, true, 0, 0);
+    lastTints = tints();
+    const tintBuf = buffer(lastTints); attrib(line.prog, "a_tint", 4, gl.UNSIGNED_BYTE, true, 0, 0);
+    tintWasBuf = buffer(lastTints); attrib(line.prog, "a_tintWas", 4, gl.UNSIGNED_BYTE, true, 0, 0);
     bufs.p3 = buffer(made.lineP); attrib(line.prog, "a_p3", 3, gl.FLOAT, false, 0, 0);
     bufs.when = buffer(made.lineWhen[0]); attrib(line.prog, "a_when", 1, gl.FLOAT, false, 0, 0);
-    const fill = (b, x) => { gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, x, gl.STATIC_DRAW); };
-    retint = () => fill(tintBuf, tints());
+    retint = () => { lastTints = tints(); fill(tintBuf, lastTints); fill(tintWasBuf, lastTints); };
     /* the stars take their new places at once; the lines, unseen at first, one piece in each of the next frames */
     reshape = () => { fill(p3Buf, form.P); fill(xyBuf, data.xy); fill(whenBuf, made.starWhen[+deep]); };
     relines = [() => fill(bufs.xy, made.lineXy), () => fill(bufs.p3, made.lineP), () => fill(bufs.when, made.lineWhen[+deep]), () => retint()];
@@ -479,8 +509,13 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
 
   /* ---------- camera ---------- */
   const cam = { cx: 0, cy: 0, cz: 0, k: 1, yaw: 0, tilt: 0, mix: 0 };
-  const whenOf = (g) => (deep ? form.when(form.C[g]) : F.when(F.C[g], g)), wet = (w) => (sea >= 1 || w <= sea ? 1 : 0.15);
+  /* River and Spiral: the water flows along the course, in 3D as in 2D, and does not rise as a level */
+  const followsCourse = () => F.name === "river" || F.name === "spiral";
+  const whenOf = (g) => (deep && !followsCourse() ? form.when(form.C[g]) : F.when(F.C[g], g)), wet = (w) => (sea >= 1 || w <= sea ? 1 : 0.15);
   let sea = 1;                              /* how high the water stands, 0 to 1 */
+  /* once the sea has risen it stays up, and then goes down to its rest: held = [where it stays, how far down it has gone, 0 to 1];
+     faded: how far the surface of the risen sea has faded, 0 to 1 */
+  let held = null, faded = 0;
   let Wpx = 1, Hpx = 1, dpr = 1, insetR = 0;
   const ox = () => (Wpx - insetR) / 2, oy = () => Hpx / 2;
   const away = () => (old && morph < 1 ? old.near + morph * (form.near - old.near) : form.near) * Math.max(Hpx, 0.7 * Wpx);      /* pixels from the viewer to what is looked at */
@@ -505,7 +540,6 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     const cw = Math.cos(c.yaw), sw = Math.sin(c.yaw), cp = Math.cos(c.tilt), sp = Math.sin(c.tilt), a = px / c.k, b = py / c.k;
     return { cx: c.cx + a * cw + b * sw * cp, cy: c.cy - a * sw + b * cw * cp, cz: c.cz - b * sp };
   };
-  const toWorld = (sx, sy) => [(sx - ox()) / cam.k + cam.cx, (sy - oy()) / cam.k + cam.cy];
   const wholeK = () => Math.min((Wpx - insetR) / W0.w, Hpx / W0.h) * 0.92;      /* the whole map in view */
   const clampK = (k) => Math.max(wholeK() / 2, Math.min(K_MAX, k));
   /* 1, or less when the map is smaller than its titles and halos were given room for */
@@ -527,7 +561,7 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     if (matchMedia("(prefers-reduced-motion: reduce)").matches) ms = 0;
     anim = (now) => {
       const t = ms ? Math.min(1, (now - t0) / ms) : 1;
-      const e = t < 0.5 ? 2 * t * t : 1 - (-2 * t + 2) ** 2 / 2;
+      const e = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
       /* zoom in log space, and pan so the screen centre moves at an even pace on screen */
       cam.k = Math.exp(Math.log(from.k) + (Math.log(k) - Math.log(from.k)) * e);
       cam.cx = from.cx + (cx - from.cx) * e;
@@ -600,6 +634,23 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     dirty();
   }
   function setSea(v) { sea = v; dirty(); }
+  /* Where the water is in a shape, flat (F) or solid (form): at, how far along the proof it covers, which is where its
+     surface is; seen, how much of the surface shows; settled, whether it stands (at rest or risen) or moves through the
+     proof; down, how far it has gone down to its rest. It rises with the sea; risen, it stays and its surface fades;
+     lowered, it goes down to its bed, or, in a shape without one, sinks and fades. null: there is no water. */
+  function waterIn(shape) {
+    const pool = shape.pool ?? null, bed = pool === null ? null : shape.when(shape === form ? [0, 0, pool] : [0, pool]);
+    if (held) {
+      const [q, e] = held;
+      if (bed !== null) return { at: q + e * (bed - q), seen: 1 - faded, settled: true, down: e };
+      return e < 1 ? { at: q * (1 - e), seen: (1 - e * e) * (1 - faded), settled: true, down: e } : null;
+    }
+    if (sea < 1) return { at: sea, seen: Math.min(1, sea * 12, (1 - sea) * 25), settled: false, down: 0 };
+    return bed === null ? null : { at: bed, seen: 1, settled: true, down: 1 };
+  }
+  /* what the stars and lines under the water are measured against */
+  const flooded = () => waterIn(deep && !followsCourse() ? form : F)?.at ?? -1;
+  function setWater(q, down = 0, fade = 0) { held = q === null ? null : [q, down]; faded = q === null ? 0 : fade; dirty(); }
   /* the flat map and the shape hold the same stars, which move from one place to the other */
   function setDeep(on, ms = 1300) { deep = on; reshape(); relines[2](); cam.yaw = Math.atan2(Math.sin(cam.yaw), Math.cos(cam.yaw)); hover = -1; fit(ms); }
   function flyToRegion(p) {
@@ -628,6 +679,8 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
   /* ---------- what to show ---------- */
   let sel = -1, hover = -1, edges = null, names = null, groups = null;
   function setSelection(r, nb, groupList) {
+    if (r !== sel) neighbours.go(1, 380, cubicOut, 0);
+    if ((r >= 0) !== (sel >= 0)) chosen.go(r >= 0 ? 1 : 0, 260);
     sel = r;
     edges = nb;
     groups = groupList || null;
@@ -663,7 +716,7 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
   /* the row one points at: its star or module, and the lines the list is about, as pairs of stars */
   function setPointed(at, pairs = [], dir = "") { pointed = at && { ...at, pairs, dir }; dirty(); }
   const setNames = (list) => { names = list; dirty(); };
-  const setInset = (px) => { insetR = px; dirty(); };
+  const setInset = (px) => inset.go(px, 320);
 
   /* ---------- drawing ---------- */
   let queued = false;
@@ -676,12 +729,15 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     queued = false;
     clock += Math.min(40, now - lastFrame) / 1000; lastFrame = now;
     if (deep && sea >= 1 && calm < 1) { calm = Math.min(1, calm + 0.025); dirty(); } else if (sea < 1 || !deep) calm = 0;
+    insetR = inset.value; waving = false;
+    if (tweens.some((t) => t.moving)) dirty();
     if (anim && anim(now)) dirty();
     step(now);
     drawUnder();
     drawPoints();
     drawOverlay();
     on.camera?.(cam);
+    if (waving && !still() && !document.hidden && !queued) setTimeout(dirty, 33);
   }
   let USES = [...hex(LOOK.uses), 1], USED_BY = [...hex(LOOK.usedBy), 1];
   /* ---------- behind the stars: each galaxy's glow, and the links between galaxies ---------- */
@@ -703,13 +759,16 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     return s.map((v) => Math.sqrt(v / top));
   };
   let riverColor, flowAt;
+  /* a point of the river's course on the screen, flat or in 3D */
+  const onCourse = (i) => (form.path ? both(...mid[i], form.path[i]) : toScreen(...mid[i]));
   function river() { riverColor = mid && shadesOfRiver(); flowAt = mid && flows(); }
   river();
   /* ---------- the water ---------- */
-  let clock = 0, lastFrame = 0, calm = 0;      /* the clock of the waves runs only while something moves */
+  let clock = 0, lastFrame = 0, calm = 0, waving = false;      /* the clock of the waves runs while the water is seen */
   /* a system that asks for less transparency gets thicker water */
   const thick = matchMedia("(prefers-reduced-transparency: reduce)").matches ? 2 : 1;
-  const SEA = () => (LOOK.day ? [0.12, 0.46, 0.66] : [0.36, 0.74, 0.95]);
+  /* the water has no colour of its own: its line, glints and sheen are a cool white light, or a grey ink by day */
+  const SEA = () => (LOOK.day ? [0.34, 0.4, 0.47] : [0.86, 0.9, 0.95]);
   /* the clouds the water has just reached, each with how far its ripple has come, 0 to 1 */
   const RIPPLE = 0.12, justReached = () => (sea >= 1 ? [] : src.order.map((g) => [g, (sea - whenOf(g)) / RIPPLE]).filter(([, a]) => a > 0 && a < 1));
   /* points of light on the flat water: scattered over the map, or along the proof */
@@ -717,48 +776,108 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     const a = (i * 0.754878) % 1, b = (i * 0.56984) % 1, p = mid ? mid[Math.floor(a * D)].map((v, k) => v + 900 * (((i * [0.3247, 0.6823][k]) % 1) + ((i * [0.8191, 0.4142][k]) % 1) - 1)) : [W0.x0 + W0.w * (1.6 * a - 0.3), W0.y0 + W0.h * (1.3 * b - 0.15)];
     return { p, w: mid ? 0.27 + 0.73 * a : F.when(p), phase: (i * 2.39996) % 6.2832, pace: 0.5 + 0.9 * ((i * 0.618034) % 1) };
   }));
+  /* a calm sea seen from the side: short, low wavelets under its line. Near the line they are many, thin and close
+     together; further down, as nearer to the eye, they are fewer, longer and fainter. Each rocks slowly where it is, and
+     now and then one catches the light. They keep their place on the water as the map moves. */
+  const WAVELETS = Array.from({ length: 520 }, (_, i) => ({ a: (i * 0.618034) % 1, d: ((i * 0.754878) % 1) ** 1.8, ph: (i * 2.39996) % 6.2832, pace: 0.35 + 0.5 * ((i * 0.41421) % 1) }));
+  function wavelets(c, m, place) {
+    const shine = LOOK.day ? c.map((v) => 0.75 * v) : c.map((v) => v + 0.55 * (1 - v));
+    back.lineWidth = 0.9;
+    for (const w of WAVELETS) {
+      const at = place(w);
+      if (!at) continue;
+      const [x, y, dx, dy, near] = at, len = 6 + 34 * (1 - near) * 0.8 + 4 * w.d;
+      if (x < -len || y < -len || x > Wpx + len || y > Hpx + len) continue;
+      const glint = Math.max(0, Math.sin(clock * 0.9 * w.pace + 3 * w.ph)) ** 12, a = m * (0.05 + 0.13 * near * near + 0.5 * glint * near);
+      if (a < 0.015) continue;
+      const hx = (dx * len) / 2, hy = (dy * len) / 2, bow = 0.35 + 0.5 * (1 - near);
+      back.beginPath(); back.moveTo(x - hx, y - hy); back.quadraticCurveTo(x + dy * bow, y - dx * bow, x + hx, y + hy);
+      back.strokeStyle = cssColor(glint > 0.3 ? shine : c, a); back.stroke();
+    }
+  }
+  /* where each wavelet is on the water: under a level line, along a ring on its water side, or along the tide of the river */
+  const bob = (w) => 1.2 * Math.sin(clock * w.pace + w.ph);
+  function underLine(level) {
+    const span = Math.max(Wpx, 900), [x0] = toScreen(0, 0);
+    return (w) => {
+      const y = level + 5 + w.d * (level < 0.3 * Hpx ? 0.3 : 0.55) * Hpx + bob(w), len = 6 + 34 * w.d;
+      if (y > Hpx) return null;
+      return [((((w.a * span + 0.25 * x0 + 4 * Math.sin(clock * 0.2 * w.pace + w.ph)) % span) + span) % span) * (Wpx + 2 * len) / span - len, y, 1, 0, 1 - w.d];
+    };
+  }
+  function alongRing(x, y, r, inward) {
+    const wide = Math.min(inward ? 0.85 * r : 1e9, 0.16 * Math.max(Wpx, Hpx));
+    return (w) => {
+      const b = 2 * Math.PI * w.a + 0.01 * Math.sin(clock * 0.2 * w.pace + w.ph), q = r + (inward ? -1 : 1) * (5 + w.d * wide) + bob(w);
+      if (q <= 2) return null;
+      const tx = -1.12 * Math.sin(b), ty = Math.cos(b), l = Math.hypot(tx, ty);
+      return [x + 1.12 * q * Math.cos(b), y + q * Math.sin(b), tx / l, ty / l, 1 - w.d];
+    };
+  }
+  function alongPath(on) {
+    return (w) => {
+      if (on.length < 2) return null;
+      const u = w.a * (on.length - 1), i = Math.min(on.length - 2, Math.floor(u)), f = u - i, p = on[i], q = on[i + 1];
+      let tx = q[0] - p[0], ty = q[1] - p[1]; const l = Math.hypot(tx, ty) || 1; tx /= l; ty /= l;
+      const across = (2 * ((w.ph / 6.2832) % 1) - 1) * 19 * (0.4 + 0.6 * w.d) + 0.3 * bob(w);
+      return [p[0] + f * (q[0] - p[0]) - ty * across, p[1] + f * (q[1] - p[1]) + tx * across, tx, ty, 1 - Math.abs(across) / 22];
+    };
+  }
   /* flat: a sea seen from the side, a ring that closes in or grows, or a tide that runs along the proof */
   function drawWater() {
-    const rest = sea >= 1, m = veil * (1 - cam.mix) * (rest ? 1 : Math.min(1, sea * 12, (1 - sea) * 25)), c = SEA();
-    if (m < 0.02 || (rest && (F.pool ?? null) === null)) return;
-    const swell = (u) => 1.6 * Math.sin(0.35 * u + clock * 0.35) + 0.7 * Math.sin(0.8 * u - clock * 0.3), level = F.kind === "level" ? toScreen(0, rest ? F.pool : -F.level(sea))[1] : 0;
+    const wa = waterIn(F), m = wa ? veil * (followsCourse() ? 1 : 1 - cam.mix) * wa.seen : 0, c = SEA();
+    if (m < 0.02) return;
+    waving = true;      /* the water moves whenever it is seen; its small glints are only on a calm sea, at rest or risen */
+    const { at, settled } = wa, swell = (u) => 0.9 * Math.sin(0.35 * u + clock * 0.35) + 0.45 * Math.sin(0.8 * u - clock * 0.3);
+    const level = F.kind === "level" ? toScreen(0, -F.level(at))[1] : 0;
     back.save(); back.globalCompositeOperation = "source-over"; back.lineJoin = back.lineCap = "round"; back.lineWidth = 0.8; back.strokeStyle = cssColor(c, 0.5 * m);
     back.beginPath();
     if (F.kind === "level") {
-      const g = back.createLinearGradient(0, level, 0, level + 0.6 * Hpx);
+      /* clear water seen through the side of a tank: a bright line, and under it a thin sheen, where one looks along the surface */
       for (let x = -4; x <= Wpx + 4; x += 4) back.lineTo(x, level + swell(x / 70));
-      back.stroke(); back.lineTo(Wpx + 4, Hpx); back.lineTo(-4, Hpx); back.closePath();
-      g.addColorStop(0, cssColor(c, 0.11 * thick * m)); g.addColorStop(0.03, cssColor(c, 0.055 * thick * m)); g.addColorStop(0.4, cssColor(c, 0.035 * thick * m)); g.addColorStop(1, cssColor(c, 0.02 * thick * m)); back.fillStyle = g; back.fill();
+      back.stroke();
+      const g = back.createLinearGradient(0, level, 0, level + 26);
+      g.addColorStop(0, cssColor(c, 0.1 * thick * m)); g.addColorStop(0.35, cssColor(c, 0.035 * thick * m)); g.addColorStop(1, cssColor(c, 0));
+      back.fillStyle = g; back.fillRect(0, level - 2, Wpx, 28);
+      if (settled) wavelets(c, m, underLine(level));
     } else if (F.kind === "round") {
-      const [x, y] = toScreen(F.centre[0], 0), out = F.inside === "library", r = Math.abs(F.level(sea)) * cam.k;
+      const [x, y] = toScreen(F.centre[0], 0), out = F.inside === "library", r = Math.abs(F.level(at)) * cam.k;
       for (let i = 0; i <= 180; i++) { const b = (i * Math.PI) / 90, q = Math.max(0, r + swell(6 * b) * Math.min(1, r / 60)); back.lineTo(x + 1.12 * q * Math.cos(b), y + q * Math.sin(b)); }
       back.closePath(); back.stroke();
-      /* the water is deepest in colour at its shore, as the sea's is: outside the dry middle, or inside a growing drop */
-      if (!out) back.rect(0, 0, Wpx, Hpx);
-      if (r > 1) {
-        const R = Math.max(Wpx, Hpx), g = back.createRadialGradient(x, y, out ? 0 : r, x, y, out ? r : r + 0.6 * R), s = out ? [[0, 0.03], [0.8, 0.045], [0.97, 0.09], [1, 0.11]] : [[0, 0.11], [0.03 * R / (0.6 * R), 0.07], [0.4, 0.035], [1, 0.02]];
-        for (const [at, a] of s) g.addColorStop(Math.min(1, at), cssColor(c, a * thick * m));
-        /* the path is already placed; the turn of the frame only stretches the gradient as the circle is stretched */
-        back.save(); back.translate(x, y); back.scale(1.12, 1); back.translate(-x, -y); back.fillStyle = g; back.fill("evenodd"); back.restore();
-      } else { back.fillStyle = cssColor(c, 0.04 * thick * m); back.fill("evenodd"); }
+      /* the same thin sheen as the level sea's, on the water side of the ring */
+      for (const [d, wide, a] of [[3, 6, 0.06], [9, 14, 0.03]]) {
+        const q = r + (out ? -d : d);
+        if (q <= 1) continue;
+        back.beginPath(); back.ellipse(x, y, 1.12 * q, q, 0, 0, 2 * Math.PI); back.lineWidth = wide; back.strokeStyle = cssColor(c, a * thick * m); back.stroke();
+      }
+      if (settled && r > 8) wavelets(c, m, alongRing(x, y, r, out));
     } else {
-      const u = Math.max(0, (sea - 0.27) / 0.73) * D, n0 = Math.floor(u), pts = mid.slice(0, n0 + 1);
+      const u = Math.max(0, (at - 0.27) / 0.73) * D, n0 = Math.floor(u);
       if (u > 0) {
-        if (n0 < D) pts.push(mid[n0].map((v, k) => v + (u - n0) * (mid[n0 + 1][k] - v)));
-        const on = pts.map((p) => toScreen(...p));
+        /* the course on the screen, flat or in 3D, up to where the water has come */
+        const on = [];
+        for (let i = 0; i <= n0; i++) on.push(onCourse(i));
+        if (n0 < D) { const a = onCourse(n0), b = onCourse(n0 + 1); on.push([a[0] + (u - n0) * (b[0] - a[0]), a[1] + (u - n0) * (b[1] - a[1])]); }
         for (const [w, a] of [[46, 0.03], [44, 0.02], [16, 0.03]]) { back.beginPath(); on.forEach((p, i) => back.lineTo(p[0], p[1] + swell(i / 9))); back.lineWidth = w; back.strokeStyle = cssColor(c, a * m); back.stroke(); }
+        if (settled) wavelets(c, m, alongPath(on.map((p, i) => [p[0], p[1] + swell(i / 9)])));
+        /* the front of the flowing water: a soft light that leads it along the course */
+        if (!settled) {
+          const [hx, hy] = on.at(-1), R = 30, glow = back.createRadialGradient(hx, hy, 0, hx, hy, R), shine = LOOK.day ? c : c.map((v) => v + 0.6 * (1 - v)), a = m * (0.32 + 0.06 * Math.sin(2.2 * clock));
+          glow.addColorStop(0, cssColor(shine, a)); glow.addColorStop(0.35, cssColor(shine, 0.4 * a)); glow.addColorStop(1, cssColor(shine, 0));
+          back.fillStyle = glow; back.fillRect(hx - R, hy - R, 2 * R, 2 * R);
+        }
       }
     }
     /* a thin ripple runs out from each cloud the water has just reached: on the surface where the sea is seen from the side */
     for (const [g, a] of justReached()) for (let j = 0; j < 2; j++) {
-      const q = a - 0.2 * j, [x, y] = toScreen(G[g].x, G[g].y), R = (0.4 * G[g].r + 2300 * q) * cam.k;
+      const q = a - 0.2 * j, [x, y] = deep ? centreOf(g) : toScreen(G[g].x, G[g].y), R = (0.4 * G[g].r + 2300 * q) * cam.k;
       if (q <= 0) continue;
       back.beginPath(); back.ellipse(x, F.kind === "level" ? level : y, R, (F.kind === "level" ? 0.16 : 1) * R, 0, 0, 2 * Math.PI);
       back.lineWidth = 0.6; back.strokeStyle = cssColor(c, 0.42 * (1 - q) ** 2 * Math.min(1, 8 * q) * (1 - 0.25 * j) * m); back.stroke();
     }
     /* and points of light twinkle, most near the edge of the water */
-    const at = rest ? F.when([0, F.pool]) : sea, shine = LOOK.day ? c : c.map((v) => v + 0.5 * (1 - v));
-    for (const l of lights()) {
+    const shine = LOOK.day ? c : c.map((v) => v + 0.5 * (1 - v));
+    for (const l of deep ? [] : lights()) {
       if (l.w > at) continue;
       const a = Math.exp((l.w - at) / 0.09) * (0.12 + 0.88 * Math.max(0, Math.sin(l.phase + l.pace * clock)) ** 4) * m;
       if (a < 0.03) continue;
@@ -814,6 +933,9 @@ out vec4 o;
 vec3 slope() {
   vec3 p = v_at + 0.1 * sin(v_at.yzx * 4.7 + 0.13 * u_time), w1 = vec3(2.6, 9.4, 4.6), w2 = vec3(-5.2, 15.1, 6.3), w3 = vec3(8.3, 23.6, -8.7), g;
   g = 0.0042 * w1 * cos(dot(p, w1) + 0.32 * u_time) + 0.0026 * w2 * cos(dot(p, w2) + 0.41 * u_time) + 0.0013 * w3 * cos(dot(p, w3) - 0.5 * u_time);
+  /* and small waves, short and low, that cross the swells from four sides */
+  vec3 r1 = vec3(41.0, -17.0, 9.0), r2 = vec3(-23.0, 47.0, -13.0), r3 = vec3(61.0, 29.0, 19.0), r4 = vec3(-37.0, -58.0, 23.0);
+  g += 0.00055 * r1 * cos(dot(p, r1) + 0.9 * u_time) + 0.00045 * r2 * cos(dot(p, r2) - 1.05 * u_time) + 0.0003 * r3 * cos(dot(p, r3) + 1.3 * u_time) + 0.00025 * r4 * cos(dot(p, r4) - 1.2 * u_time);
   for (int i = 0; i < 8; i++) {
     float a = u_drops[i].w;
     if (a <= 0.0 || a >= 1.0) continue;
@@ -832,7 +954,7 @@ void main() {
   float face = dot(n, eye), back = u_size.z > 0.5 && face < 0.0 ? 0.45 : 1.0;
   /* water is clear where one looks into it, and a mirror where one looks along it; the lane is the light it mirrors */
   float mirror = pow(1.0 - min(1.0, abs(face)), 4.0), shine = max(0.0, dot(n, normalize(eye + (u_size.z > 0.5 ? normalize(vec3(-0.5, 0.35, 0.9)) : sun)))), lane = u_size.z > 0.5 ? 0.75 * pow(shine, 900.0) + 0.25 * pow(shine, 120.0) : 0.2 * pow(shine, 3600.0) + 0.1 * pow(shine, 500.0);
-  float sheen = 0.06 + 1.1 * mirror, light = 2.0 * lane * back;
+  float sheen = 0.5 * mirror, light = 2.0 * lane * back;
   /* on a light page the mirrored light is where the water has no tint */
   /* a shell is seen from its front only. With the main goal in the centre it is a bubble of air in the water: clear,
      with a bright thin rim, and it makes what is behind it smaller. With Mathlib in the centre it is a drop of water:
@@ -843,12 +965,12 @@ void main() {
     if (f < 0.0) discard;
     float edge = 1.0 - f, ring = pow(edge, u_bubble > 0.5 ? 7.0 : 12.0), strong = min(1.0, v_light * 20.0);
     vec2 rim = vec2(N.x, N.y * u_turn.z - N.z * u_turn.w), bend = strong * (-70.0 * u_fine * tilt + (u_bubble > 0.5 ? -1.0 : 1.0) * 14.0 * u_fine * pow(edge, 2.5) * rim);
-    float tint = u_bubble > 0.5 ? 0.0 : 0.55 + 1.6 * mirror, light = u_bubble > 0.5 ? 2.2 * ring + 0.6 * lane : 1.2 * ring + 2.0 * lane;
+    float tint = u_bubble > 0.5 ? 0.0 : 0.5 * mirror, light = u_bubble > 0.5 ? 2.2 * ring + 0.6 * lane : 1.2 * ring + 2.0 * lane;
     if (u_day > 0.5) { tint = u_bubble > 0.5 ? 1.3 * ring : (tint + 1.2 * ring) * (1.0 - 0.9 * min(1.0, 1.6 * lane)); light = 0.0; }
     o = vec4(bend, v_light * vec2(tint, light));
     return;
   }
-  if (u_day > 0.5) { sheen = max(0.0, (0.16 + 1.1 * mirror) * (1.0 - 0.9 * min(1.0, 1.6 * lane))); light = 0.0; }
+  if (u_day > 0.5) { sheen = max(0.0, 0.5 * mirror * (1.0 - 0.9 * min(1.0, 1.6 * lane))); light = 0.0; }
   o = vec4(-70.0 * u_fine * tilt * min(1.0, v_light * 20.0), v_light * vec2(sheen * back, light));
 }`], ["u_turn", "u_deep", "u_c", "u_mid", "u_size", "u_o", "u_view", "u_k", "u_time", "u_alpha", "u_points", "u_fine", "u_day", "u_bubble", "u_drops"]);
   /* a net of triangles: rings round the middle of the sheet, or circles of latitude of the shell */
@@ -865,13 +987,14 @@ void main() {
     return v;
   });
   function drawSea() {
-    const rest = sea >= 1, m = veil * cam.mix ** 3 * (rest ? 0.75 * calm : Math.min(1, sea * 12, (1 - sea) * 25));
-    if (m < 0.02 || (rest && (form.pool ?? null) === null)) return false;
+    const wa = followsCourse() ? null : waterIn(form), m = wa ? veil * cam.mix ** 3 * wa.seen * Math.max(0.75 * calm, 1 - wa.down) : 0;
+    if (m < 0.02) return false;
+    waving = true;
     const round = form.kind === "round", bubble = round && !form.out, strength = m * (sel >= 0 || rank ? 0.35 : 1) * (LOOK.day ? 0.24 : 0.22) * thick;
     /* round a bubble, all is water: its tint first fills the picture, and the bubble then takes its place */
-    gl.bindFramebuffer(gl.FRAMEBUFFER, waterFrame); gl.clearColor(0, 0, bubble ? 0.55 * strength : 0, 0); gl.clear(gl.COLOR_BUFFER_BIT); gl.clearColor(0, 0, 0, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, waterFrame); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
     if (round) gl.disable(gl.BLEND);
-    const u = water.U, level = rest ? form.pool : form.level(sea), [mx, my] = form.name === "river" ? form.middle : form.centre;
+    const u = water.U, level = form.level(wa.at), [mx, my] = form.name === "river" ? form.middle : form.centre;
     gl.useProgram(water.prog); gl.bindVertexArray(surfaces[round ? 1 : 0]);
     gl.uniform4f(u.u_turn, Math.cos(cam.yaw), Math.sin(cam.yaw), Math.cos(cam.tilt), Math.sin(cam.tilt)); gl.uniform4f(u.u_deep, cam.cz, away() * dpr, cam.mix, 0);
     gl.uniform3f(u.u_c, cam.cx, cam.cy, cam.cz); gl.uniform3f(u.u_mid, mx, my, 0); gl.uniform3f(u.u_size, form.reach * (form.name === "river" ? 1.25 : 1.5), round ? Math.abs(level) : level, round ? 1 : 0);
@@ -894,7 +1017,7 @@ void main() {
     back.clearRect(0, 0, Wpx, Hpx);
     back.globalCompositeOperation = LOOK.day ? "source-over" : "lighter";
     const quiet = rank ? 0.3 : 1;
-    back.globalAlpha = (sel >= 0 || rank ? 0.3 : 1) * veil;
+    back.globalAlpha = (rank ? 0.3 : 1 - 0.7 * chosen.value) * veil;
     for (const l of meta.links) {
       const mine = focus >= 0 && (l.a === focus || l.b === focus);
       const strong = mine;
@@ -934,14 +1057,14 @@ void main() {
       const at = form.path ? form.path[i] : [...mid[i], 0], [x, y, f] = both(...mid[i], at), day = LOOK.day, bandR = (1 - 0.35 * sp) * riverWide * (day ? 0.42 + 0.5 * flowAt[i] : 1) * cam.k * f;
       if (!f) continue;
       if (x + bandR < 0 || y + bandR < 0 || x - bandR > Wpx || y - bandR > Hpx) continue;
-      const c = day ? riverColor[i].map((v) => v ** 1.5) : riverColor[i], a = (day ? 0.03 + 0.05 * flowAt[i] + 0.02 * (i / D) : LOOK.river) * wet(sea >= 1 ? 0 : deep ? form.when(at) : 0.27 + (0.73 * i) / D) * (form.path ? 1 : 1 - cam.mix) * veil * quiet * (sel >= 0 || focus >= 0 ? 0.5 : 1), grad = back.createRadialGradient(x, y, 0, x, y, bandR);
+      const rc = riverOf(i), c = day ? rc.map((v) => v ** 1.5) : rc, a = (day ? 0.03 + 0.05 * flowAt[i] + 0.02 * (i / D) : LOOK.river) * wet(sea >= 1 ? 0 : deep && !followsCourse() ? form.when(at) : 0.27 + (0.73 * i) / D) * (form.path ? 1 : 1 - cam.mix) * veil * quiet * (sel >= 0 || focus >= 0 ? 0.5 : 1), grad = back.createRadialGradient(x, y, 0, x, y, bandR);
       grad.addColorStop(0, cssColor(c, a)); grad.addColorStop(0.5, cssColor(c, a * 0.4)); grad.addColorStop(1, cssColor(c, 0));
       back.fillStyle = grad;
       back.fillRect(x - bandR, y - bandR, 2 * bandR, 2 * bandR);
     }
     /* the five rings of the rising sea, each in the colour of its part */
     if (cam.mix > 0.5) for (const o of form.circles) {
-      const c = [0, 1, 2].map((k) => o.of.reduce((a, g) => a + colors.haze(g)[k], 0) / o.of.length), [mx, my] = form.centre, w = wet(deep ? form.when([mx, my, o.z]) : 1);
+      const c = [0, 1, 2].map((k) => o.of.reduce((a, g) => a + hazeOf(g)[k], 0) / o.of.length), [mx, my] = form.centre, w = wet(deep ? form.when([mx, my, o.z]) : 1);
       back.lineWidth = 1;
       for (let i = 0; i < 90; i++) {
         const p = [i, i + 1].map((j) => toScreen(mx + o.r * Math.cos((j * Math.PI) / 45), my + o.r * Math.sin((j * Math.PI) / 45), o.z));
@@ -953,7 +1076,7 @@ void main() {
     G.forEach((g, i) => {
       const [x, y, f] = centreOf(i), r = 1.1 * g.r * cam.k * f, flat = 1;
       if (r < 3 || x + r < 0 || y + r < 0 || x - r > Wpx || y - r > Hpx) return;
-      const a = wet(whenOf(i)) * (dim && g.project && !dim.has(i) ? 0.25 : 1) * quiet * (g.project ? LOOK.haze : (LOOK.day ? 0.95 : 0.5) * data.level[i] ** 1.2) * Math.min(1, 260 / r) * (focus >= 0 && focus !== i ? 0.5 : 1), c = colors.haze(i);
+      const a = wet(whenOf(i)) * (dim && g.project && !dim.has(i) ? 0.25 : 1) * quiet * (g.project ? LOOK.haze : (LOOK.day ? 0.95 : 0.5) * data.level[i] ** 1.2) * Math.min(1, 260 / r) * (focus >= 0 && focus !== i ? 0.5 : 1), c = hazeOf(i);
       const grad = back.createRadialGradient(x, y, 0, x, y, r);
       grad.addColorStop(0, cssColor(c, a)); grad.addColorStop(0.45, cssColor(c, a * 0.4)); grad.addColorStop(0.75, cssColor(c, a * 0.1)); grad.addColorStop(1, cssColor(c, 0));
       back.fillStyle = grad;
@@ -971,6 +1094,8 @@ void main() {
     gl.uniform2f(u.u_view, glCanvas.width, glCanvas.height);
     gl.uniform4f(u.u_turn, Math.cos(cam.yaw), Math.sin(cam.yaw), Math.cos(cam.tilt), Math.sin(cam.tilt));
     gl.uniform4f(u.u_deep, cam.cz, away() * dpr, cam.mix, sea >= 1 ? 9 : sea);
+    gl.uniform1f(u.u_change, recolour.value);
+    gl.uniform4f(u.u_flood, flooded(), clock, still() ? 0 : 1.8 * dpr, still() ? 0 : LOOK.day ? 0.6 : 0.9); gl.uniform1f(u.u_cell, 75 * dpr);
   }
   function drawPoints() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, skyFrame);
@@ -979,16 +1104,18 @@ void main() {
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE);             /* light adds up */
-    const selecting = sel >= 0;
+    const selecting = sel >= 0, sm = chosen.value;
     gl.useProgram(line.prog);
     gl.bindVertexArray(lineVao);
     setCamera(line.U);
     /* a line keeps its width on screen while the stars shrink, so it dims as they do */
-    gl.uniform1f(line.U.u_alpha, veil * ((selecting ? 0.5 : 1) * (rank ? 0.35 : 1) * Math.max(0.14, Math.min(0.9, cam.k * 0.9))) * Math.max(0.15, Math.min(1, cam.k / 0.6)));
+    gl.uniform1f(line.U.u_alpha, veil * ((1 - 0.5 * sm) * (rank ? 0.35 : 1) * Math.max(0.14, Math.min(0.9, cam.k * 0.9))) * Math.max(0.15, Math.min(1, cam.k / 0.6)));
     gl.uniform4f(line.U.u_line, ...LOOK.line, 0);
+    gl.uniform1f(line.U.u_stream, 0);
     gl.drawArrays(gl.LINES, 0, plain);
     if (LOOK.day) gl.uniform4f(line.U.u_line, ...LOOK.line, 1);
-    gl.uniform1f(line.U.u_alpha, veil * (selecting || rank ? 0.25 : 1) * (LOOK.day ? 2.1 : LOOK.current) * small() ** 1.5);
+    gl.uniform1f(line.U.u_alpha, veil * (rank ? 0.25 : 1 - 0.75 * sm) * (LOOK.day ? 2.1 : LOOK.current) * small() ** 1.5);
+    gl.uniform1f(line.U.u_stream, drifting && followsCourse() && !still() ? 1.6 : 0);
     gl.drawArrays(gl.LINES, plain, currentEnds);
     gl.useProgram(prog);
     gl.bindVertexArray(vao);
@@ -997,7 +1124,7 @@ void main() {
     gl.uniform1f(U.u_dpr, dpr);
     gl.uniform1f(U.u_most, most);
     gl.uniform1f(U.u_small, small());
-    gl.uniform1f(U.u_alpha, selecting ? 0.2 : 1);
+    gl.uniform1f(U.u_alpha, 1 - 0.8 * sm);
     gl.uniform4f(U.u_tint, 0, 0, 0, 0);
     gl.uniform1f(U.u_rank, rank ? 1 : 0);
     gl.uniform4f(U.u_look, LOOK.dust, LOOK.libDust, LOOK.room, LOOK.day ? 1 : 0);
@@ -1017,10 +1144,11 @@ void main() {
   }
   function drawNeighbours() {
     const least = (count) => (count > 500 ? 0.8 : 1.8);     /* below 1 pixel, as many: those without room are dust too */
-    gl.uniform4f(U.u_tint, USED_BY[0], USED_BY[1], USED_BY[2], least(usedByCount));
+    const f = neighbours.value;
+    gl.uniform4f(U.u_tint, f * USED_BY[0], f * USED_BY[1], f * USED_BY[2], least(usedByCount));
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, usedByBuf);
     gl.drawElements(gl.POINTS, usedByCount, gl.UNSIGNED_INT, 0);
-    gl.uniform4f(U.u_tint, USES[0], USES[1], USES[2], least(usesCount));
+    gl.uniform4f(U.u_tint, f * USES[0], f * USES[1], f * USES[2], least(usesCount));
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, usesBuf);
     gl.drawElements(gl.POINTS, usesCount, gl.UNSIGNED_INT, 0);
   }
@@ -1041,9 +1169,17 @@ void main() {
     for (let r = 0; r < n; r++) colors.colors[4 * r + 3] = dim && G[data.galaxy[r]].project && !dim.has(data.galaxy[r]) ? 45 : 255;
     gl.bindBuffer(gl.ARRAY_BUFFER, colorBuf); gl.bufferData(gl.ARRAY_BUFFER, colors.colors, gl.STATIC_DRAW); dirty();
   }
-  /* the look changed: every colour is taken again */
-  function relook() {
+  /* The look changed: every colour is taken again. A change of colours, as from the spectrum to one colour, blends
+     each from the old to the new in OKLab in ms milliseconds, slowly at the start and at the end; previous holds the old. */
+  let previous = null;
+  const hazeOf = (g) => (recolour.moving ? between(previous.colors.haze(g), colors.haze(g), recolour.value) : colors.haze(g));
+  const riverOf = (i) => (recolour.moving && previous.river ? between(previous.river[i], riverColor[i], recolour.value) : riverColor[i]);
+  function relook(ms = 0) {
+    previous = { colors, river: riverColor, tints: lastTints };
     colors = palette(data); ink = hex(LOOK.title); plane = LOOK.plane; river(); retint();
+    fill(colorWasBuf, previous.colors.colors);
+    if (previous.tints) fill(tintWasBuf, previous.tints);
+    recolour.go(1, ms, cubicInOut, 0);
     USES = [...hex(LOOK.uses), 1]; USED_BY = [...hex(LOOK.usedBy), 1];
     gl.bindBuffer(gl.ARRAY_BUFFER, colorBuf); gl.bufferData(gl.ARRAY_BUFFER, colors.colors, gl.STATIC_DRAW); setDim(dim);
     loadFonts(); dirty();
@@ -1234,9 +1370,8 @@ void main() {
       ctx.fillStyle = "#ff2d2d"; ctx.fill(); ctx.lineWidth = 1.2; ctx.strokeStyle = "#fff"; ctx.stroke();
     }
   }
-  /* first what glows most, then the rest by size */
+  /* first what glows most, then the larger */
   const byGlow = Uint32Array.from(data.radius.keys()).sort((a, b) => data.glow[b] - data.glow[a] || data.radius[b] - data.radius[a] || a - b);
-  const bySize = Uint32Array.from(data.radius.keys()).sort((a, b) => data.radius[b] - data.radius[a] || a - b);
   const depthCache = new Int16Array(meta.modules.name.length).fill(-1);
   function depthOf(m) {
     if (depthCache[m] >= 0) return depthCache[m];
@@ -1248,6 +1383,7 @@ void main() {
 
   function drawEdges(free) {
     const [sx, sy] = star(sel);
+    ctx.save(); ctx.globalAlpha = neighbours.value;
     const draw = (list, rgb) => {
       const shown = Math.min(list.length, EDGE_CAP);
       ctx.lineWidth = 1;
@@ -1281,6 +1417,7 @@ void main() {
       const w = ctx.measureText(label).width;
       if (free(tx - w / 2, ty - 8, w, 16)) text(label, tx, ty, fontSans(500, 11), inkC(0.9));
     }
+    ctx.restore();
   }
   const rarestCache = new WeakMap();
   function rarest(list, k) {
@@ -1316,16 +1453,29 @@ void main() {
   function setTurning(on) { canTurn = on; if (!on && deep) fit(); }
   /* the view moves by itself, as slowly as a cloud of stars seems to: in 3D it turns, and in both it sways and comes a
      little nearer and goes back. It rests while the reader moves it, points at a star or reads about one. */
-  let drifting = 0, touched = 0, pace = 0, before = 0, since = 0;
+  let drifting = 0, touched = 0, pace = 0, before = 0, since = 0, course = null;
+  /* the way the river's course runs through the middle of the view, on the screen: looked for again every half second */
+  function courseHere(now) {
+    if (course && now - course.t < 500) return course;
+    let b = 0, d = Infinity;
+    for (let i = 0; i <= D; i += 2) { const [x, y] = onCourse(i), e = (x - ox()) ** 2 + (y - oy()) ** 2; if (e < d) { d = e; b = i; } }
+    const [ax, ay] = onCourse(Math.max(0, b - 3)), [bx, by] = onCourse(Math.min(D, b + 3)), l = Math.hypot(bx - ax, by - ay) || 1;
+    return (course = { t: now, x: (bx - ax) / l, y: (by - ay) / l });
+  }
   function drift(now) {
     const dt = Math.min(250, now - before) / 1000, wait = anim || change || drag || pinch.size || hover >= 0 || sel >= 0 || now - touched < 1500;
     before = now; pace += ((wait ? 0 : 1) - pace) * Math.min(1, dt * (wait ? 6 : 0.8));
     if (!anim && !change && !drag && !pinch.size && pace > 0.01) {
-      const v = pace * dt, w = Math.min(Wpx, Hpx);
+      const v = 0.6 * pace * dt, w = Math.min(Wpx, Hpx);
       since += v;
-      Object.assign(cam, slide(cam, 0.06 * w * 0.11 * Math.cos(0.11 * since) * v, 0.04 * w * 0.083 * Math.cos(0.083 * since + 1) * v));
+      if (followsCourse() && mid) {
+        /* in River and Spiral, a long slow float down the course and back, and a little across it */
+        const { x, y } = courseHere(now), along = 0.005 * w * Math.cos(0.05 * since) * v, across = 0.00135 * w * Math.cos(0.09 * since + 1) * v;
+        Object.assign(cam, slide(cam, along * x - across * y, along * y + across * x));
+      } else Object.assign(cam, slide(cam, 0.06 * w * 0.11 * Math.cos(0.11 * since) * v, 0.04 * w * 0.083 * Math.cos(0.083 * since + 1) * v));
       cam.k = clampK(cam.k * Math.exp(0.035 * 0.07 * Math.cos(0.07 * since) * v));
-      if (deep) { cam.yaw += 0.04 * v; cam.tilt = Math.max(0, Math.min(1.5, cam.tilt + 0.08 * 0.06 * Math.cos(0.06 * since) * v)); }
+      /* in 3D the view turns, but not along a river: it only tilts a little */
+      if (deep) { if (!followsCourse()) cam.yaw += 0.04 * v; cam.tilt = Math.max(0, Math.min(1.5, cam.tilt + (followsCourse() ? 0.05 : 0.08) * 0.06 * Math.cos(0.06 * since) * v)); }
       dirty();
     }
     drifting = requestAnimationFrame(drift);
@@ -1402,6 +1552,6 @@ void main() {
     toScreen, pick, dirty,
     /* where a star is on the screen, if it is seen by itself there, with its size */
     shown: (r) => { const [x, y, f] = star(r); return f && (data.spare[r] * cam.k * f >= LOOK.room || first.has(r)) && x > 8 && y > 8 && x < Wpx - insetR - 8 && y < Hpx - 8 ? [x, y, Math.max(1, radiusPx(r) * f)] : null; },
-    relook, get families() { return families(meta); }, areaColor: (a) => colors.areaColor(a), galaxyColor: (g) => colors.galaxyColor(g),
+    relook, setWater, get recolouring() { return recolour.value; }, get water() { return waterIn(deep && !followsCourse() ? form : F) ?? { at: -1, seen: 0 }; }, get families() { return families(meta); }, areaColor: (a) => colors.areaColor(a), galaxyColor: (g) => colors.galaxyColor(g),
   };
 }

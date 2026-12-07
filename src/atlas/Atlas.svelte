@@ -2,11 +2,14 @@
      right for the selected declaration and its neighbours. -->
 <script>
   import { onMount } from "svelte";
+  import { fly, fade } from "svelte/transition";
+  import { cubicInOut, cubicOut, linear, quadOut, sineInOut } from "svelte/easing";
   import Prose from "../Prose.svelte";
   import { open, groupNeighbours, searchIndex } from "./lib/data.js";
-  import { createMap, cssColor, listRadius, oklch } from "./lib/map.js";
+  import { createMap, listRadius } from "./lib/map.js";
+  import { cssColor, hex, hueOf, oklch, toHex } from "./lib/colour.js";
   import { SHAPES, CENTRES, about } from "./lib/shapes.js";
-  import { LOOK, HUES, setLook, hex, rampOf } from "./lib/look.js";
+  import { LOOK, HUES, ACCENTS, setLook, rampOf, accentOf } from "./lib/look.js";
 
   let { base } = $props();
 
@@ -14,31 +17,71 @@
 
   /* ---------- the appearance: all in one panel, and remembered ---------- */
   const THEMES = { system: "System", light: "Light", dark: "Dark" }, COLOURS = { many: "Spectrum", one: "One colour" }, VIEWS = { "2d": "2D", "3d": "3D" }, TURNS = { fixed: "Fixed", free: "Manual", auto: "Manual + drift" };
-  const USUAL = { view: "2d", shape: "river", centre: "goal", turn: "free", theme: "system", colours: "many", hue: "Red" };
-  const CHOICES = { view: VIEWS, shape: SHAPES, centre: CENTRES, turn: TURNS, theme: THEMES, colours: COLOURS, hue: HUES };
+  const USUAL = { view: "2d", shape: "river", centre: "goal", turn: "free", theme: "system", colours: "many", hue: 20, strength: 1, accent: 272, accentStrength: 1 };
+  const CHOICES = { view: VIEWS, shape: SHAPES, centre: CENTRES, turn: TURNS, theme: THEMES, colours: COLOURS };
+  /* the numbers of the look: a hue, 0 to 360, and how much colour, 0 (grey) to 1 */
+  const NUMBERS = { hue: 360, strength: 1, accent: 360, accentStrength: 1 };
+  /* the motion of the page: none for a reader who asks for less */
+  const calmly = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 1;
   const system = matchMedia("(prefers-color-scheme: dark)");
   let look = $state({ ...USUAL }), looks = $state(0), panel = $state(false);      /* looks counts the changes, for the colours the pane shows */
   {
     let saved = {};
     try { saved = JSON.parse(localStorage.appearance || "{}"); } catch { /* no storage: the usual look */ }
     /* an address such as ?view=3d&shape=sea opens with that look */
-    for (const [k, v] of [...Object.entries(saved), ...new URLSearchParams(location.search)]) if (CHOICES[k] && v in CHOICES[k]) look[k] = v;
+    for (const [k, v] of [...Object.entries(saved), ...new URLSearchParams(location.search)]) {
+      if (CHOICES[k] && v in CHOICES[k]) look[k] = v;
+      /* a hue may be named, as it was before any hue could be chosen */
+      const x = NUMBERS[k] && (typeof v === "string" && v in HUES ? HUES[v] : +v);
+      if (NUMBERS[k] && Number.isFinite(x)) look[k] = Math.max(0, Math.min(NUMBERS[k], x));
+    }
   }
   const deep = $derived(look.view === "3d");
-  function relook() { setLook(look.theme === "system" ? system.matches : look.theme === "dark", look.colours === "one" ? look.hue : null); map?.relook(); looks++; }
-  function choose1(change) {
+  /* A new theme comes in by a short cross-fade of the whole window, where the browser can do it; new colours by a blend
+     of every colour of the map. soft: not at once */
+  function relook(soft = false, coloursOnly = false) {
+    const go = (ms = 0) => { setLook(look.theme === "system" ? system.matches : look.theme === "dark", look.colours === "one" ? [look.hue, look.strength] : null, [look.accent, look.accentStrength]); map?.relook(ms); looks++; };
+    if (soft && coloursOnly) { go(calmly * 700); return; }
+    if (!soft || !calmly || !document.startViewTransition) { go(); return; }
+    /* a second change before the first has faded in only skips the first fade */
+    const t = document.startViewTransition(() => { go(); return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); });
+    for (const p of [t.ready, t.finished, t.updateCallbackDone]) p.catch(() => {});
+  }
+  function choose1(change, soft = true) {
     const old = { ...look };
     Object.assign(look, change);
     try { localStorage.appearance = JSON.stringify(look); } catch { /* it holds for this visit */ }
-    if (["theme", "colours", "hue"].some((k) => look[k] !== old[k])) relook();
+    if (["theme", "colours", "hue", "strength", "accent", "accentStrength"].some((k) => look[k] !== old[k])) relook(soft, look.theme === old.theme);
     if (look.shape !== old.shape || look.centre !== old.centre) { stopSea(); map?.setShape(look.shape, look.centre, 1900); }
     if (look.turn !== old.turn) { map?.setTurning(look.turn !== "fixed"); map?.setDrift(look.turn === "auto"); }
     if (look.view !== old.view) { stopSea(); map?.setDeep(look.view === "3d"); }
   }
   relook();
-  system.addEventListener("change", relook);
-  /* each single colour as the chosen theme shows it: its pale end and its deep end */
-  const swatches = $derived((looks, Object.fromEntries(Object.keys(HUES).map((k) => [k, rampOf(k, LOOK.day).map((c) => cssColor(oklch(...c)))]))));
+  system.addEventListener("change", () => relook(true));
+  /* The two colours one may choose, each a hue and how much colour it has, 0 (grey) to 1: the one colour of the project,
+     and the accent of the buttons, links and chosen controls. Each has a few at hand, a slider over every hue, and the
+     system's picker for any colour; most: the chroma of a full colour, for that picker. */
+  const PICKS = [
+    { label: "Colour", hue: "hue", strength: "strength", slider: "Hue", most: 0.17,
+      presets: Object.fromEntries(Object.entries(HUES).map(([k, h]) => [k, [h, 1]])),
+      colour: (h, c) => rampOf(h, LOOK.day, c)[1],
+      /* its pale end and its deep end */
+      swatch: (h, c) => { const [pale, deep] = rampOf(h, LOOK.day, c).map((x) => cssColor(oklch(...x))); return `linear-gradient(135deg, ${pale} 45%, ${deep} 55%)`; },
+      slide: (h) => ({ hue: h }),
+      caption: (name) => name ?? (look.strength < 0.15 ? "Grey" : `Hue ${Math.round(look.hue)}°`) },
+    { label: "Accent", hue: "accent", strength: "accentStrength", slider: "Accent hue", most: 0.12, round: true,
+      presets: ACCENTS,
+      colour: (h, c) => accentOf(h, c, LOOK.day).text,
+      swatch: (h, c) => cssColor(oklch(...accentOf(h, c, LOOK.day).text)),
+      slide: (h) => ({ accent: h, accentStrength: Math.max(0.6, look.accentStrength) }),
+      caption: (name) => `${name ?? `Hue ${Math.round(look.accent)}°`} · buttons, links and chosen controls` },
+  ];
+  const presetNow = (p) => Object.entries(p.presets).find(([, [h, c]]) => look[p.hue] === h && look[p.strength] === c)?.[0];
+  const trackOf = (p) => `linear-gradient(90deg, ${Array.from({ length: 13 }, (_, i) => cssColor(oklch(...p.colour(30 * i, look[p.strength])))).join(", ")})`;
+  function pick(p, value) {
+    const [h, c] = hueOf(hex(value));
+    choose1({ [p.hue]: Math.round(h), [p.strength]: Math.round(100 * Math.min(1, c / p.most)) / 100 }, false);
+  }
   const paint = (g) => (looks, map.galaxyColor(g)), silver = () => (looks, hex(LOOK.lib));
 
   /* ---------- now and then a star of the map twinkles. It is chosen at random among those seen one by one: a third of
@@ -102,7 +145,7 @@
         under: underEl, gl: glEl, overlay: overlayEl, data: d,
         on: {
           /* a clicked star is in view already: stay, so its lines to the libraries are seen */
-          select: (r) => (r < 0 ? clear() : select(r, { push: true, fly: false })),
+          select: (r) => (r < 0 ? (remember(), clear()) : select(r, { push: true, fly: false })),
           galaxy: (g) => showGalaxy(g),
           hover: (r, x, y) => { hover = { r, x, y }; },
           /* when the map was first drawn, so a test can tell what came before it */
@@ -116,7 +159,7 @@
       if (look.shape !== "river") map.setShape(look.shape, look.centre);
       if (deep) map.setDeep(true, 0); else map.fit(0);
       status = "";
-      window.atlas = { data, map, select, clear, showGalaxy, openList };
+      window.atlas = { data, map, select, clear, showGalaxy, openList, choose: choose1, get index() { return index; } };
       /* the names wait for the first frame: the map is worth seeing before search is */
       requestAnimationFrame(() => requestAnimationFrame(loadNames));
     }).catch((e) => { error = `Could not open the atlas at ${base}. ${e.message || e}`; });
@@ -143,7 +186,7 @@
     const id = decodeURIComponent(location.hash.slice(1));
     if (!id) { if (sel >= 0) clear(false); return; }
     const r = index.exact(id);
-    if (r >= 0 && r !== sel) select(r, { push: false });
+    if (r >= 0 && r !== sel) { going = true; try { select(r, { push: false }); } finally { going = false; } }
   }
   function writeAddress(r, push) {
     if (!names) return;
@@ -153,10 +196,35 @@
     if (push) history.pushState(null, "", url); else history.replaceState(null, "", url);
   }
 
+  /* ---------- where one has been: each view of the pane, so that one can go back ---------- */
+  let been = $state.raw([]), going = false, recentOpen = $state(false);
+  const here = () => (sel >= 0 ? { star: sel, list } : galaxy >= 0 ? { galaxy } : list ? { list } : { sky: true });
+  const same = (a, b) => a && b && a.star === b.star && a.galaxy === b.galaxy && a.list === b.list && a.sky === b.sky;
+  function remember() {
+    if (going || !data) return;
+    const h = here();
+    if (!same(h, been.at(-1))) been = [...been, h].slice(-40);
+  }
+  /* back: to the view before, or else to the one above: the list a star was opened from, or the whole sky */
+  const backTo = $derived(been.length ? been.at(-1) : sel >= 0 && list ? { list } : { sky: true });
+  const viewName = (v) => (v.sky ? "The whole sky" : v.galaxy !== undefined ? titleOf(data.meta.galaxies[v.galaxy]) : v.star !== undefined ? shortName(v.star) : v.list.title);
+  function visit(v) {
+    going = true;
+    try {
+      if (v.star !== undefined) { if (v.list !== list) openList(v.list ?? null); select(v.star, { push: true }); }
+      else if (v.galaxy !== undefined) showGalaxy(v.galaxy);
+      else if (v.list) openList(v.list);
+      else toSky(false);
+    } finally { going = false; }
+  }
+  function goBack() { const v = backTo; if (been.length) been = been.slice(0, -1); recentOpen = false; visit(v); }
+  function toSky(keep = true) { if (keep) remember(); recentOpen = false; openList(null); clear(); map.fit(); }
+
   /* ---------- selection ---------- */
   let ticket = 0;
   let galaxy = $state(-1);
   function showGalaxy(g) {
+    if (g !== galaxy) remember();
     openList(null);
     galaxy = g;
     map.setFocus(g);
@@ -166,6 +234,7 @@
   let lists = $state.raw([]), list = $state.raw(null), rows = $state(10);
   const groupsOfLists = $derived([...new Set(lists.map((l) => l.group))].map((g) => [g, lists.filter((l) => l.group === g)]));
   function openList(l) {
+    if (l && l !== list) remember();
     clear();
     list = l; rows = 10;
     map.setRank(l);
@@ -202,6 +271,8 @@
   const titleOf = (g) => g.title || g.name;
   const linksOf = (g, from, to) => data.meta.links.filter((l) => l[from] === g).map((l) => ({ i: l[to], count: l.count }));
   async function select(r, { push = true, fly = true } = {}) {
+    if (r !== sel) remember();
+    recentOpen = false;
     const mine = ++ticket;
     sel = r; galaxy = -1;
     map.setFocus(-1);
@@ -252,7 +323,7 @@
   function onKey(e) {
     if (e.target instanceof HTMLInputElement) return;
     if (e.key === "/") { searchEl?.focus(); e.preventDefault(); }
-    else if (e.key === "Escape") { if (panel) panel = false; else if (sel < 0 && list) openList(null); else clear(); }
+    else if (e.key === "Escape") { if (recentOpen) recentOpen = false; else if (panel) panel = false; else if (sel >= 0 || galaxy >= 0 || list) goBack(); }
     else if (e.key === "+" || e.key === "=") map?.zoomBy(1.6);
     else if (e.key === "-") map?.zoomBy(1 / 1.6);
     else if (e.key === "f") map?.fit();
@@ -260,19 +331,61 @@
   }
 
   /* ---------- the sea rises from the libraries to the main theorem ---------- */
-  let sea = $state(1), rising = $state(0);
+  /* tide: rest, rising, paused, risen or lowering. faded: how far the surface of the risen sea has faded */
+  let sea = $state(1), tide = $state("rest"), faded = 0;
   /* the bar of the sea has the colours of the project: all of them, or the one from pale to deep */
   const shades = $derived((looks, data && map ? map.families.flatMap((f) => f.clouds.map(({ i }) => cssColor(paint(i)))) : ["gray", "gray"]));
-  function setSea(v) { sea = v; map?.setSea(v); }
-  function stopSea() { cancelAnimationFrame(rising); rising = 0; setSea(1); }
-  function rise() {
-    if (rising) { stopSea(); return; }
-    const t0 = performance.now();
-    const go = (now) => {
-      const q = Math.min(1, (now - t0) / 16000);
-      setSea(q); rising = q < 1 ? requestAnimationFrame(go) : 0;
+  /* the words of the water: in River and Spiral it flows along the course, elsewhere it rises */
+  const WATER = {
+    sea: { go: "Let the sea rise", back: "Lower the sea", going: "The sea goes down…", done: "The sea has risen: the whole proof is under water." },
+    river: { go: "Let the river flow", back: "Let the water go back", going: "The water goes back…", done: "The river has reached the main goal: the whole proof is under water." },
+  };
+  const words = $derived(WATER[look.shape === "river" || look.shape === "spiral" ? "river" : "sea"]);
+  /* one motion of the water at a time: each frame step has the eased time, 0 to 1; then done */
+  let motion = 0;
+  function play(ms, ease, step, done) {
+    cancelAnimationFrame(motion);
+    const t0 = performance.now(), go = (now) => {
+      const t = ms > 0 ? Math.min(1, (now - t0) / ms) : 1;
+      step(ease(t));
+      if (t < 1) motion = requestAnimationFrame(go); else { motion = 0; done?.(); }
     };
-    rising = requestAnimationFrame(go);
+    motion = requestAnimationFrame(go);
+  }
+  const halt = () => { cancelAnimationFrame(motion); motion = 0; };
+  function setSea(v) { sea = v; map?.setSea(v); }
+  function surface(f) { faded = f; map?.setWater(1, 0, f); }
+  function stopSea() { halt(); tide = "rest"; map?.setWater(null); setSea(1); }
+  /* the sea rises through the proof in 16 seconds, from the start or from where it was paused */
+  function rise() {
+    const from = tide === "paused" ? sea : 0;
+    tide = "rising"; map?.setWater(null);
+    play(16000 * (1 - from), linear, (e) => setSea(from + (1 - from) * e), risen);
+  }
+  function pause() { halt(); tide = "paused"; }
+  /* risen, it stays up; its surface stays where it is and fades away, slowly at the start and at the end */
+  function risen() {
+    tide = "risen"; setSea(1); surface(0);
+    play(calmly * 2600, sineInOut, surface);
+  }
+  /* Lowered, a faded surface first comes back where it was. Then the water goes down to its rest in about three
+     seconds, slowly at first and at the end, and what it had not reached yet lights up in the first part of that time. */
+  function lower() {
+    if (tide === "risen" && faded > 0) {
+      const f = faded;
+      tide = "lowering";
+      play(calmly * 1400 * f, sineInOut, (e) => surface(f * (1 - e)), () => { tide = "risen"; lower(); });
+      return;
+    }
+    const q = tide === "risen" ? 1 : sea;
+    tide = "lowering";
+    play(calmly * 3200, linear, (t) => { map.setWater(q, cubicInOut(t)); setSea(q + (1 - q) * quadOut(Math.min(1, t / 0.4))); }, stopSea);
+  }
+  /* the bar: to its end, the sea has risen; short of it, it waits there */
+  function seaTo(v) {
+    halt();
+    if (v >= 1) { risen(); return; }
+    tide = "paused"; map?.setWater(null); setSea(v);
   }
   function togglePane() {
     paneOpen = !paneOpen;
@@ -331,7 +444,15 @@
     {#snippet row(label, key, names, now = look[key])}
       <div class="at-choice"><span>{label}</span><div class="at-forms" role="group" aria-label={label}>{#each Object.entries(names) as [k, name]}<button aria-pressed={now === k} class:on={now === k} onclick={() => choose1({ [key]: k })}>{name}</button>{/each}</div></div>
     {/snippet}
-    <section class="at-look" id="atLook" aria-label="Appearance">
+    {#snippet picker(p)}
+      <div class="at-choice at-tall"><span>{p.label}</span><div class="at-pick">
+        <div class="at-hues" role="group" aria-label={p.label}>{#each Object.entries(p.presets) as [name, [h, c]]}{@const on = presetNow(p) === name}<button class:at-acc={p.round} title={name} aria-label={name} aria-pressed={on} class:on style="background:{(looks, p.swatch(h, c))}" onclick={() => choose1({ [p.hue]: h, [p.strength]: c })}></button>{/each}</div>
+        <div class="at-slide"><input type="range" min="0" max="360" step="1" value={look[p.hue]} aria-label={p.slider} style="--track:{(looks, trackOf(p))}" oninput={(e) => choose1(p.slide(+e.target.value), false)} />
+          <label class="at-any" title="Any colour"><input type="color" value={(looks, toHex(oklch(...p.colour(look[p.hue], look[p.strength]))))} oninput={(e) => pick(p, e.target.value)} />Any colour</label></div>
+        <em>{p.caption(presetNow(p))}</em>
+      </div></div>
+    {/snippet}
+    <section class="at-look" id="atLook" aria-label="Appearance" transition:fly={{ y: -6, duration: 180 * calmly, easing: cubicOut }}>
       {@render row("View", "view", VIEWS)}
       {@render row("Shape", "shape", SHAPES)}
       {#if look.shape === "nut"}{@render row("In the centre", "centre", CENTRES)}{/if}
@@ -339,25 +460,28 @@
       {@render row("Movement", "turn", deep ? TURNS : { free: TURNS.free, auto: TURNS.auto }, deep || look.turn === "auto" ? look.turn : "free")}
       {@render row("Theme", "theme", THEMES)}
       {@render row("Colours", "colours", COLOURS)}
-      {#if look.colours === "one"}
-        <div class="at-choice"><span>Colour</span><div class="at-hues" role="group" aria-label="Colour">{#each Object.keys(HUES) as name}<button title={name} aria-label={name} aria-pressed={look.hue === name} class:on={look.hue === name} style="background:linear-gradient(135deg, {swatches[name][0]} 45%, {swatches[name][1]} 55%)" onclick={() => choose1({ hue: name })}></button>{/each}<em>{look.hue}</em></div></div>
-      {/if}
+      {#each PICKS as p (p.label)}{#if p.hue !== "hue" || look.colours === "one"}{@render picker(p)}{/if}{/each}
       <div class="at-choice"><button class="at-reset" onclick={() => choose1(USUAL)}>Reset</button><small>Remembered in this browser. The key 3 switches 2D and 3D.</small></div>
     </section>
   {/if}
   <div class="at-hint">
     <div class="at-row2">
-      <button class="at-rise" onclick={rise} title="Step through the proof in dependency order">{rising ? "Stop the sea" : "Let the sea rise"}</button>
-      <input type="range" min="0" max="1" step="0.002" value={sea} aria-label="Sea level (position in the dependency order)" title="Sea level (position in the dependency order)" style="--at:{100 * sea}%; --shades:{shades.join(",")}; --here:{shades[Math.round(sea * (shades.length - 1))]}" oninput={(e) => { cancelAnimationFrame(rising); rising = 0; setSea(+e.target.value); }} />
+      {#if tide === "rising"}<button class="at-rise" onclick={pause}>Pause</button>
+      {:else if tide === "lowering"}<button class="at-rise" disabled>{words.going}</button>
+      {:else}
+        {#if tide !== "risen"}<button class="at-rise" onclick={rise} title="Step through the proof in dependency order">{tide === "paused" ? "Continue" : words.go}</button>{/if}
+        {#if tide !== "rest"}<button class="at-rise" onclick={lower}>{words.back}</button>{/if}
+      {/if}
+      <input type="range" min="0" max="1" step="0.002" value={sea} aria-label="Sea level (position in the dependency order)" title="Sea level (position in the dependency order)" style="--at:{100 * sea}%; --shades:{shades.join(",")}; --here:{shades[Math.round(sea * (shades.length - 1))]}" oninput={(e) => seaTo(+e.target.value)} />
     </div>
-    <p>{about(look.shape, look.centre, deep)} Let the sea rise to step through the proof in dependency order.{!deep ? "" : look.turn === "fixed" ? " Drag to move." : " Drag to turn, Shift and drag to move."}</p>
+    <p>{#if tide === "risen"}<b>{words.done}</b> {/if}{about(look.shape, look.centre, deep)} {words.go} to step through the proof in dependency order.{!deep ? "" : look.turn === "fixed" ? " Drag to move." : " Drag to turn, Shift and drag to move."}</p>
   </div>
   {#if status || error}
     <div class="at-status" class:error>{error || status}</div>
   {/if}
 
   {#if hover.r >= 0 && names && hover.r !== sel}
-    <div class="at-tip" style="left:{hover.x + 14}px; top:{hover.y + 12}px">
+    <div class="at-tip" style="left:{hover.x + 14}px; top:{hover.y + 12}px" in:fade={{ duration: 120 * calmly }}>
       <div class="at-mono">{names[hover.r]}</div>
       <div class="at-muted">{where(hover.r)}</div>
       {#if list?.place[hover.r]}<div>{list.title}: {fmt(list.value[hover.r])} {list.unit} · place {fmt(list.place[hover.r])}</div>{/if}
@@ -365,13 +489,28 @@
     </div>
   {/if}
 
+  {#snippet navigation()}
+    <nav class="at-nav" aria-label="Back">
+      <button class="at-navback" onclick={goBack} title="Back (Esc)"><span aria-hidden="true">‹</span> {viewName(backTo)}</button>
+      {#if sel >= 0 && trail.length > 1}<button class="at-navbtn" aria-expanded={recentOpen} onclick={() => { recentOpen = !recentOpen; }}>Recent</button>{/if}
+      {#if !backTo.sky}<button class="at-navbtn" onclick={() => toSky()} title="Back to the whole sky">Whole sky</button>{/if}
+      {#if recentOpen}
+        <ul class="at-recent" aria-label="Recently visited" transition:fly={{ y: -4, duration: 160 * calmly, easing: cubicOut }}>
+          {#each trail.slice(1) as t}
+            <li><button onclick={() => select(t, { push: true })} title={names?.[t]}><span class="at-dot" style="background:{cssColor(paint(data.galaxy[t]))}"></span><span class="at-mono">{shortName(t)}</span><span class="at-muted">{titleOf(data.meta.galaxies[data.galaxy[t]])}</span></button></li>
+          {/each}
+        </ul>
+      {/if}
+    </nav>
+  {/snippet}
   {#if paneOpen}
-    <aside class="at-pane" id="atPane">
+    <aside class="at-pane" id="atPane" transition:fly={{ x: 48, duration: 280 * calmly, easing: cubicOut }}>
+      {#key `${sel}|${galaxy}|${list?.title}`}<div class="at-view" in:fly={{ y: 8, duration: 240 * calmly, easing: cubicOut }}>
       {#if !data}
         <p class="at-muted">Loading…</p>
       {:else if galaxy >= 0}
         {@const g = data.meta.galaxies[galaxy]}
-        <button class="at-more at-back" onclick={() => { clear(); map.fit(); }}>← The whole sky</button>
+        {@render navigation()}
         <h2><span class="at-dot" style="background:{cssColor(paint(galaxy))}"></span> {titleOf(g)}</h2>
         <p class="at-muted">Galaxy <span class="at-mono">{g.name}</span> · {plural(g.count, "declaration")}</p>
         <h4>{g.project ? "Most important declarations" : "Largest stars"}</h4>
@@ -411,7 +550,7 @@
           <ul class="at-about">{#each g.about as t}<li><Prose text={t} /></li>{/each}</ul>
         {/if}
       {:else if sel < 0 && list}
-        <button class="at-more at-back" onclick={() => { openList(null); }}>← All rankings</button>
+        {@render navigation()}
         <h2>{list.title}</h2>
         <p class="at-muted">{list.about}</p>
         <p class="at-muted">On the map, <b>light</b> is the place in this list. <b>Size</b> is the number{list.modules ? " of the module" : ""}. The first ten carry their place. {list.others ? "A line joins the two of a pair." : list.dir ? `Point at a row to see the lines ${ABOUT_LINES[list.dir]}.` : `Point at a row to see where its ${list.modules ? "module" : "star"} is.`}</p>
@@ -537,18 +676,10 @@
           {/each}
         </ul>
       {:else}
-        {#if trail.length > 1}
-          <div class="at-trail" aria-label="Recently visited">
-            {#each trail.slice(1) as t}
-              <button class="at-chip at-mono" onclick={() => select(t, { push: true })} title={names?.[t]}>
-                {names ? names[t].slice(names[t].lastIndexOf(".") + 1) : t}
-              </button>
-            {/each}
-          </div>
-        {/if}
-        {#if list}<button class="at-more at-back" onclick={() => clear()}>← {list.title}</button>{/if}
+        {@render navigation()}
         <h3 class="at-mono at-name">{names ? names[sel] : `#${sel}`}</h3>
         <p class="at-muted">{KIND[data.kind[sel]]} in {where(sel)}</p>
+        <p class="at-in"><button class="at-galaxy" onclick={() => showGalaxy(data.galaxy[sel])} title="Show its galaxy"><span class="at-dot" style="background:{cssColor(paint(data.galaxy[sel]))}"></span>{titleOf(data.meta.galaxies[data.galaxy[sel]])}</button></p>
         {#if lean}
           <p class="at-links">
             <a href={lean.docs} target="_blank" rel="noopener">Documentation</a>
@@ -618,6 +749,7 @@
           {/each}
         {/if}
       {/if}
+      </div>{/key}
     </aside>
   {/if}
 </div>
