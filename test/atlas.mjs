@@ -2,6 +2,7 @@
    Chrome, and check what it loads and when as well as what it shows.
 
      node test/atlas.mjs path/to/site [screenshot-dir]
+     ATLAS_THROTTLE=4 node test/atlas.mjs path/to/site    (the page runs four times slower)
 
    The site is served by this script, with the directory beside it, where the doc-gen4 pages may be
    (`#docs` in titles.json). It keeps a log of every file it was asked for:
@@ -153,6 +154,8 @@ try {
   const system = (theme) => send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: theme }] });
   await system("dark");
   await send("Emulation.setFocusEmulationEnabled", { enabled: true });      /* a headless page has no focus */
+  /* ATLAS_THROTTLE=4 runs the page four times slower, as on a slow CI runner, to find checks that only hold on a fast computer */
+  if (+process.env.ATLAS_THROTTLE > 1) await send("Emulation.setCPUThrottlingRate", { rate: +process.env.ATLAS_THROTTLE });
   await send("Page.addScriptToEvaluateOnNewDocument", {
     source: "window.__errs = []; addEventListener('error', e => __errs.push(String(e.message))); "
       + "addEventListener('unhandledrejection', e => __errs.push(String(e.reason)));",
@@ -302,8 +305,9 @@ try {
     && [[335, 360], [15, 35], [35, 55], [145, 175], [200, 215], [225, 245], [255, 285]].every(([lo, hi], i) => [byNight, byDay].every((s) => { const h = hueOf(Object.values(s)[i]); return h >= lo && h <= hi; })), Object.entries(byNight).map(([k, c]) => `${k} ${hueOf(c).toFixed(0)}/${hueOf(byDay[k]).toFixed(0)}`).join(", "));
   /* a change of colours blends from the old to the new, in OKLab, over most of a second */
   const blend = await evaluate(`const { map } = window.atlas, at = (q) => map.families.flatMap((f) => f.clouds.map((c) => map.galaxyColor(c.i)))[0];
-    [...document.querySelectorAll("#atLook button")].find((b) => b.textContent === "Spectrum").click(); const t0 = performance.now(); await new Promise((r) => setTimeout(r, 200)); const during = map.recolouring;
-    await new Promise((r) => setTimeout(r, 1200)); return { during, after: map.recolouring, ms: performance.now() - t0 }`);
+    [...document.querySelectorAll("#atLook button")].find((b) => b.textContent === "Spectrum").click(); const t0 = performance.now(); await new Promise((r) => setTimeout(r, 50)); const during = map.recolouring;
+    while (map.recolouring < 1 && performance.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 50));
+    return { during, after: map.recolouring, ms: Math.round(performance.now() - t0) }`);
   check("from one colour to the spectrum the colours blend, and then rest", blend.during > 0 && blend.during < 1 && blend.after === 1, JSON.stringify(blend));
   await press("One colour");
   /* any hue, from the slider */
@@ -607,13 +611,15 @@ try {
     map.setDeep(false, 0); window.atlas.choose({ shape: 'sea' }); await sleep(300);
     const out = [words()]; button().click(); await sleep(800); out.push(+range.value, words());
     button().click(); await wait(); out.push(words()); const paused = +range.value; await sleep(300); out.push(+range.value === paused);
-    await set(1); await sleep(200); out.push(words(), map.water.seen); await sleep(2800); out.push(map.water.seen, map.water.at);
+    await set(1); await sleep(200); out.push(words(), map.water.seen); await sleep(600); out.push(map.water.seen); await sleep(2200); out.push(map.water.seen, map.water.at);
     [...document.querySelectorAll('.at-rise')].find((e) => e.textContent === 'Lower the sea').click(); await sleep(5000); out.push(words(), +range.value);
     window.atlas.choose({ shape: 'river' }); await sleep(300); out.push(words()); return out;`);
   check("the sea rises by its button, pauses, and goes on", rose[0] === "Let the sea rise" && rose[1] > 0 && rose[1] < 0.3 && rose[2] === "Pause" && rose[3] === "Continue / Lower the sea" && rose[4], JSON.stringify(rose.slice(0, 5)));
-  check("risen, it stays, and its surface fades where it is", rose[5] === "Lower the sea" && rose[6] > 0.9 && rose[7] === 0 && rose[8] === 1, JSON.stringify(rose.slice(5, 9)));
-  check("lowered, it goes back to its rest", rose[9] === "Let the sea rise" && rose[10] === 1, JSON.stringify(rose.slice(9, 11)));
-  check("in the river the water flows", rose[11] === "Let the river flow", rose[11]);
+  /* the surface fades over 2.6 s: two looks during the fade see it going, and the last sees it gone, at the top. A slow
+     computer looks later, so the check asks only that it fades gradually, not how far it is at a given time */
+  check("risen, it stays, and its surface fades where it is", rose[5] === "Lower the sea" && rose[6] <= 1 && rose[6] > rose[7] && rose[7] > 0 && rose[8] === 0 && rose[9] === 1, JSON.stringify(rose.slice(5, 10)));
+  check("lowered, it goes back to its rest", rose[10] === "Let the sea rise" && rose[11] === 1, JSON.stringify(rose.slice(10, 12)));
+  check("in the river the water flows", rose[12] === "Let the river flow", rose[12]);
 
   /* ---- fingers ---- */
   await evaluate("window.atlas.map.setDeep(true, 0); window.atlas.map.setShape('sea')");
