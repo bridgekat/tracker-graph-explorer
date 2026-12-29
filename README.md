@@ -103,6 +103,9 @@ npm run atlas -- workspace.json.gz site/ titles.json comparator.json declaration
 npx serve site                                                              # or any static server
 ```
 
+The export starts with a format number. The build refuses an export with another number or with
+none, so tracker and this repository must be at versions that belong together.
+
 `site/` is a static site: `index.html` and the data beside it. It works from any static
 server, GitHub Pages included, but not from `file://`, since the page fetches its data.
 `index.html?data=path/` reads data from another directory.

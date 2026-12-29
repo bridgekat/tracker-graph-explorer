@@ -79,6 +79,7 @@ if (!src || !outDir) {
   console.error("usage: node scripts/build-atlas.mjs graph.json[.gz] out-dir [titles.json] [comparator.json] [declaration-data.bmp]");
   process.exit(2);
 }
+const EXPORT = 1;                                       /* the format of tracker's export that this script reads */
 const SHARDS = 256;
 const KINDS = ["definition", "theorem", "axiom"];       /* anything else is 3 */
 const PROJECT = 0, DIRECT = 1, INDIRECT = 2, ASIDE = 3; /* classes of star; ASIDE is a project star outside the river */
@@ -93,6 +94,9 @@ const raw = readFileSync(src);
 const bytes = raw[0] === 0x1f && raw[1] === 0x8b ? gunzipSync(raw) : raw;
 const sha256 = createHash("sha256").update(bytes).digest("hex");
 const g = JSON.parse(bytes.toString("utf8"));
+if (g.format !== EXPORT)
+  throw new Error(`the export has ${g.format === undefined ? "no format number" : `format ${JSON.stringify(g.format)}`}, and this atlas reads format ${EXPORT}: `
+    + "use the versions of tracker and of the atlas that belong together");
 for (const k of ["packages", "modules", "nodes"])
   if (!Array.isArray(g[k])) throw new Error(`missing "${k}": export with \`tracker graph --workspace\``);
 const M = g.modules, all = g.nodes;
