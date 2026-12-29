@@ -568,7 +568,7 @@ button {
 .at-hint input::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; margin-top: -4px; border: 2px solid var(--paper); border-radius: 50%; background: var(--here); box-shadow: 0 0 0 1px var(--ink3); }
 .at-hint input::-moz-range-thumb { box-sizing: border-box; width: 14px; height: 14px; border: 2px solid var(--paper); border-radius: 50%; background: var(--here); box-shadow: 0 0 0 1px var(--ink3); }
 .at-rise, .at-reset { padding: 4px 11px; border: 1px solid var(--rule); border-radius: 7px; color: var(--ink); }
-.at-rise { border-color: color-mix(in srgb, var(--accent) 45%, var(--rule)); color: var(--accent-strong); }
+.at-rise { min-width: 9.5em; border-color: color-mix(in srgb, var(--accent) 45%, var(--rule)); color: var(--accent-strong); }
 .at-rise:hover:not(:disabled) { background: var(--accent-wash); }
 .at-rise:disabled { opacity: 0.6; cursor: default; }
 .at-row2 .at-rise + .at-rise { margin-left: -4px; }

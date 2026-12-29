@@ -356,17 +356,21 @@
   function setSea(v) { sea = v; map?.setSea(v); }
   function surface(f) { faded = f; map?.setWater(1, 0, f); }
   function stopSea() { halt(); tide = "rest"; map?.setWater(null); setSea(1); }
-  /* the sea rises through the proof in 16 seconds, from the start or from where it was paused */
+  /* the sea rises through the proof at an even pace, 16 seconds for all of it, from the start or from where it was
+     paused. In its last 2.4 seconds it glides to rest at the top: its speed falls as 1 - 3s² + 2s³, so the slowing
+     itself starts and ends gently, and the water comes to a stop without a jolt */
   function rise() {
-    const from = tide === "paused" ? sea : 0;
+    const from = tide === "paused" ? sea : 0, even = 16000 * (1 - from), glide = Math.min(2400, even), ms = even + glide / 2, a = glide / ms;
     tide = "rising"; map?.setWater(null);
-    play(16000 * (1 - from), linear, (e) => setSea(from + (1 - from) * e), risen);
+    const arrive = (t) => { const s = Math.max(0, (t - 1 + a) / a); return (Math.min(t, 1 - a) + a * (s - s ** 3 + s ** 4 / 2)) / (1 - a / 2); };
+    play(ms, arrive, (e) => setSea(from + (1 - from) * e), risen);
   }
   function pause() { halt(); tide = "paused"; }
-  /* risen, it stays up; its surface stays where it is and fades away, slowly at the start and at the end */
+  /* risen, it stays up; its surface stays where it is, its waves settle, and it fades into the sky in about three
+     seconds, slowly at the start and at the end */
   function risen() {
     tide = "risen"; setSea(1); surface(0);
-    play(calmly * 2600, sineInOut, surface);
+    play(calmly * 3200, sineInOut, surface);
   }
   /* Lowered, a faded surface first comes back where it was. Then the water goes down to its rest in about three
      seconds, slowly at first and at the end, and what it had not reached yet lights up in the first part of that time. */
@@ -474,7 +478,7 @@
       {/if}
       <input type="range" min="0" max="1" step="0.002" value={sea} aria-label="Sea level (position in the dependency order)" title="Sea level (position in the dependency order)" style="--at:{100 * sea}%; --shades:{shades.join(",")}; --here:{shades[Math.round(sea * (shades.length - 1))]}" oninput={(e) => seaTo(+e.target.value)} />
     </div>
-    <p>{#if tide === "risen"}<b>{words.done}</b> {/if}{about(look.shape, look.centre, deep)} {words.go} to step through the proof in dependency order.{!deep ? "" : look.turn === "fixed" ? " Drag to move." : " Drag to turn, Shift and drag to move."}</p>
+    <p>{about(look.shape, look.centre, deep)} {#if tide === "risen"}<b>{words.done}</b>{:else}{words.go} to step through the proof in dependency order.{/if}{!deep ? "" : look.turn === "fixed" ? " Drag to move." : " Drag to turn, Shift and drag to move."}</p>
   </div>
   {#if status || error}
     <div class="at-status" class:error>{error || status}</div>

@@ -49,7 +49,7 @@ vec2 seenAt(vec3 q, vec2 flat2, float k, vec2 o) {
   vec2 d = vec2(q.x * u_turn.x - q.y * u_turn.y, q.x * u_turn.y + q.y * u_turn.x);
   float away = 1.0 - (d.y * u_turn.w + q.z * u_turn.z) * k * u_turn.w / u_deep.y;
   f = away < 0.12 ? 0.0 : 1.0 / away;
-  wet = mix(1.0, 0.07, smoothstep(u_deep.w - 0.004, u_deep.w + 0.012, a_when));
+  wet = mix(1.0, 0.07, smoothstep(u_deep.w, u_deep.w + 0.016, a_when));
   under = 1.0 - smoothstep(u_flood.x - 0.004, u_flood.x + 0.012, a_when);
   seen = 1.0 - 0.16 * under * smoothstep(0.0, 0.4, u_flood.x - a_when);
   vec2 cell = mix(flat2 + u_c, a_p3.xy, u_deep.z) * k / u_cell;
@@ -511,7 +511,8 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
   const cam = { cx: 0, cy: 0, cz: 0, k: 1, yaw: 0, tilt: 0, mix: 0 };
   /* River and Spiral: the water flows along the course, in 3D as in 2D, and does not rise as a level */
   const followsCourse = () => F.name === "river" || F.name === "spiral";
-  const whenOf = (g) => (deep && !followsCourse() ? form.when(form.C[g]) : F.when(F.C[g], g)), wet = (w) => (sea >= 1 || w <= sea ? 1 : 0.15);
+  /* how far the water has lit a thing at w, 0 to 1: over the same short stretch ahead of it as the stars in the shader */
+  const whenOf = (g) => (deep && !followsCourse() ? form.when(form.C[g]) : F.when(F.C[g], g)), lit = (w) => (sea >= 1 ? 1 : Math.max(0, Math.min(1, (sea + 0.016 - w) / 0.016))), wet = (w) => 0.15 + 0.85 * lit(w);
   let sea = 1;                              /* how high the water stands, 0 to 1 */
   /* once the sea has risen it stays up, and then goes down to its rest: held = [where it stays, how far down it has gone, 0 to 1];
      faded: how far the surface of the risen sea has faded, 0 to 1 */
@@ -638,14 +639,16 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
      surface is; seen, how much of the surface shows; settled, whether it stands (at rest or risen) or moves through the
      proof; down, how far it has gone down to its rest. It rises with the sea; risen, it stays and its surface fades;
      lowered, it goes down to its bed, or, in a shape without one, sinks and fades. null: there is no water. */
+  /* how much of the risen surface is left as it fades: the square, so that to the eye it dims evenly and leaves no faint ghost */
+  const left = () => (1 - faded) ** 2;
   function waterIn(shape) {
     const pool = shape.pool ?? null, bed = pool === null ? null : shape.when(shape === form ? [0, 0, pool] : [0, pool]);
     if (held) {
       const [q, e] = held;
-      if (bed !== null) return { at: q + e * (bed - q), seen: 1 - faded, settled: true, down: e };
-      return e < 1 ? { at: q * (1 - e), seen: (1 - e * e) * (1 - faded), settled: true, down: e } : null;
+      if (bed !== null) return { at: q + e * (bed - q), seen: left(), settled: true, down: e };
+      return e < 1 ? { at: q * (1 - e), seen: (1 - e * e) * left(), settled: true, down: e } : null;
     }
-    if (sea < 1) return { at: sea, seen: Math.min(1, sea * 12, (1 - sea) * 25), settled: false, down: 0 };
+    if (sea < 1) return { at: sea, seen: Math.min(1, sea * 12), settled: false, down: 0 };
     return bed === null ? null : { at: bed, seen: 1, settled: true, down: 1 };
   }
   /* what the stars and lines under the water are measured against */
@@ -727,8 +730,10 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
   }
   function frame(now) {
     queued = false;
-    clock += Math.min(40, now - lastFrame) / 1000; lastFrame = now;
-    if (deep && sea >= 1 && calm < 1) { calm = Math.min(1, calm + 0.025); dirty(); } else if (sea < 1 || !deep) calm = 0;
+    const dt = Math.min(40, now - lastFrame) / 1000;
+    clock += dt; lastFrame = now;
+    rippled = sea < lastSea ? sea : Math.max(sea, rippled + dt / 16); lastSea = sea;
+    if (sea >= 1 && calm < 1) { calm = Math.min(1, calm + 0.025); dirty(); } else if (sea < 1) calm = 0;
     insetR = inset.value; waving = false;
     if (tweens.some((t) => t.moving)) dirty();
     if (anim && anim(now)) dirty();
@@ -770,12 +775,10 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
   /* the water has no colour of its own: its line, glints and sheen are a cool white light, or a grey ink by day */
   const SEA = () => (LOOK.day ? [0.34, 0.4, 0.47] : [0.86, 0.9, 0.95]);
   /* the clouds the water has just reached, each with how far its ripple has come, 0 to 1 */
-  const RIPPLE = 0.12, justReached = () => (sea >= 1 ? [] : src.order.map((g) => [g, (sea - whenOf(g)) / RIPPLE]).filter(([, a]) => a > 0 && a < 1));
-  /* points of light on the flat water: scattered over the map, or along the proof */
-  const lights = () => (F.lights ??= Array.from({ length: 1500 }, (_, i) => {
-    const a = (i * 0.754878) % 1, b = (i * 0.56984) % 1, p = mid ? mid[Math.floor(a * D)].map((v, k) => v + 900 * (((i * [0.3247, 0.6823][k]) % 1) + ((i * [0.8191, 0.4142][k]) % 1) - 1)) : [W0.x0 + W0.w * (1.6 * a - 0.3), W0.y0 + W0.h * (1.3 * b - 0.15)];
-    return { p, w: mid ? 0.27 + 0.73 * a : F.when(p), phase: (i * 2.39996) % 6.2832, pace: 0.5 + 0.9 * ((i * 0.618034) % 1) };
-  }));
+  /* rippled: where the ripples are measured from. It follows the water, and when the water slows or stops it runs on at
+     the water's usual pace, so that every ripple finishes its run */
+  let rippled = 1, lastSea = 1;
+  const RIPPLE = 0.12, justReached = () => (sea >= 1 && !held ? [] : src.order.map((g) => [g, (rippled - whenOf(g)) / RIPPLE]).filter(([, a]) => a > 0 && a < 1));
   /* a calm sea seen from the side: short, low wavelets under its line. Near the line they are many, thin and close
      together; further down, as nearer to the eye, they are fewer, longer and fainter. Each rocks slowly where it is, and
      now and then one catches the light. They keep their place on the water as the map moves. */
@@ -828,7 +831,7 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
     const wa = waterIn(F), m = wa ? veil * (followsCourse() ? 1 : 1 - cam.mix) * wa.seen : 0, c = SEA();
     if (m < 0.02) return;
     waving = true;      /* the water moves whenever it is seen; its small glints are only on a calm sea, at rest or risen */
-    const { at, settled } = wa, swell = (u) => 0.9 * Math.sin(0.35 * u + clock * 0.35) + 0.45 * Math.sin(0.8 * u - clock * 0.3);
+    const { at, settled } = wa, calmer = 1 - faded, swell = (u) => calmer * 0.9 * Math.sin(0.35 * u + clock * 0.35) + calmer * 0.45 * Math.sin(0.8 * u - clock * 0.3);
     const level = F.kind === "level" ? toScreen(0, -F.level(at))[1] : 0;
     back.save(); back.globalCompositeOperation = "source-over"; back.lineJoin = back.lineCap = "round"; back.lineWidth = 0.8; back.strokeStyle = cssColor(c, 0.5 * m);
     back.beginPath();
@@ -839,7 +842,7 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
       const g = back.createLinearGradient(0, level, 0, level + 26);
       g.addColorStop(0, cssColor(c, 0.1 * thick * m)); g.addColorStop(0.35, cssColor(c, 0.035 * thick * m)); g.addColorStop(1, cssColor(c, 0));
       back.fillStyle = g; back.fillRect(0, level - 2, Wpx, 28);
-      if (settled) wavelets(c, m, underLine(level));
+      if (settled) wavelets(c, m * calm, underLine(level));
     } else if (F.kind === "round") {
       const [x, y] = toScreen(F.centre[0], 0), out = F.inside === "library", r = Math.abs(F.level(at)) * cam.k;
       for (let i = 0; i <= 180; i++) { const b = (i * Math.PI) / 90, q = Math.max(0, r + swell(6 * b) * Math.min(1, r / 60)); back.lineTo(x + 1.12 * q * Math.cos(b), y + q * Math.sin(b)); }
@@ -859,9 +862,9 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
         for (let i = 0; i <= n0; i++) on.push(onCourse(i));
         if (n0 < D) { const a = onCourse(n0), b = onCourse(n0 + 1); on.push([a[0] + (u - n0) * (b[0] - a[0]), a[1] + (u - n0) * (b[1] - a[1])]); }
         for (const [w, a] of [[46, 0.03], [44, 0.02], [16, 0.03]]) { back.beginPath(); on.forEach((p, i) => back.lineTo(p[0], p[1] + swell(i / 9))); back.lineWidth = w; back.strokeStyle = cssColor(c, a * m); back.stroke(); }
-        if (settled) wavelets(c, m, alongPath(on.map((p, i) => [p[0], p[1] + swell(i / 9)])));
+        if (settled) wavelets(c, m * calm, alongPath(on.map((p, i) => [p[0], p[1] + swell(i / 9)])));
         /* the front of the flowing water: a soft light that leads it along the course */
-        if (!settled) {
+        if (!settled || held) {
           const [hx, hy] = on.at(-1), R = 30, glow = back.createRadialGradient(hx, hy, 0, hx, hy, R), shine = LOOK.day ? c : c.map((v) => v + 0.6 * (1 - v)), a = m * (0.32 + 0.06 * Math.sin(2.2 * clock));
           glow.addColorStop(0, cssColor(shine, a)); glow.addColorStop(0.35, cssColor(shine, 0.4 * a)); glow.addColorStop(1, cssColor(shine, 0));
           back.fillStyle = glow; back.fillRect(hx - R, hy - R, 2 * R, 2 * R);
@@ -875,16 +878,6 @@ export function createMap({ under, gl: glCanvas, overlay, data, on }) {
       back.beginPath(); back.ellipse(x, F.kind === "level" ? level : y, R, (F.kind === "level" ? 0.16 : 1) * R, 0, 0, 2 * Math.PI);
       back.lineWidth = 0.6; back.strokeStyle = cssColor(c, 0.42 * (1 - q) ** 2 * Math.min(1, 8 * q) * (1 - 0.25 * j) * m); back.stroke();
     }
-    /* and points of light twinkle, most near the edge of the water */
-    const shine = LOOK.day ? c : c.map((v) => v + 0.5 * (1 - v));
-    for (const l of deep ? [] : lights()) {
-      if (l.w > at) continue;
-      const a = Math.exp((l.w - at) / 0.09) * (0.12 + 0.88 * Math.max(0, Math.sin(l.phase + l.pace * clock)) ** 4) * m;
-      if (a < 0.03) continue;
-      const [x, y] = toScreen(...l.p), s = 0.5 + 0.7 * a;
-      if (x < 0 || y < 0 || x > Wpx || y > Hpx) continue;
-      back.beginPath(); back.arc(x, y, s, 0, 2 * Math.PI); back.fillStyle = cssColor(shine, 0.85 * a); back.fill();
-    }
     back.restore();
   }
   /* in 3D: one thin sheet of water, level or a shell, almost still and almost clear, as glass is. One slope, of a few
@@ -896,7 +889,7 @@ in vec3 a_q;
 uniform vec4 u_turn, u_deep;
 uniform vec3 u_c, u_mid, u_size;      /* u_size: how wide, the level, 1 for a shell */
 uniform vec2 u_o, u_view;
-uniform float u_k, u_time, u_alpha, u_points;      /* u_points: the pixels of a point of light, or 0 for the sheet */
+uniform float u_k, u_time, u_alpha;
 out float v_light;
 out vec3 v_at, v_place, v_eye, v_up;
 void main() {
@@ -912,13 +905,6 @@ void main() {
   v_eye = vec3(-d.x, away * u_turn.w - d.y, away * u_turn.z - q.z) / away;
   v_up = shell ? a_q : vec3(0.0, 0.0, 1.0);
   v_light = u_alpha * (shell ? 1.0 : 1.0 - smoothstep(0.7, 1.0, length(a_q.xy)));
-  if (u_points > 0.0) {
-    /* each point has its own time, and most are nearly dark at any moment; they shine in the lane of the light */
-    float id = float(gl_VertexID), own = fract(sin(id * 0.129898) * 43758.5453), wink = pow(max(0.0, sin(6.2832 * fract(sin(id * 0.78233) * 12578.1459) + (0.3 + 0.7 * own) * u_time)), 6.0);
-    vec3 n = vec3(v_up.x * u_turn.x - v_up.y * u_turn.y, v_up.x * u_turn.y + v_up.y * u_turn.x, v_up.z), eye = normalize(v_eye), sun = normalize(vec3(-0.2, -u_turn.w, u_turn.z + 0.04));
-    v_light *= (0.04 + 0.96 * wink) * (0.22 + 0.9 * pow(max(0.0, dot(n, normalize(eye + sun))), 60.0)) * clamp(1.0 / (e * e), 0.3, 1.6);
-    gl_PointSize = u_points * (1.0 + 0.9 * wink) * clamp(1.0 / e, 0.7, 1.5);
-  }
 }`, `#version 300 es
 precision highp float;
 in float v_light;
@@ -926,7 +912,7 @@ in vec3 v_at, v_place, v_eye, v_up;
 uniform vec3 u_size;
 uniform vec4 u_turn;
 uniform highp float u_time;
-uniform float u_points, u_fine, u_day, u_bubble;       /* u_fine: the pixels of the screen for one of the page */
+uniform float u_fine, u_day, u_bubble;       /* u_fine: the pixels of the screen for one of the page */
 uniform vec4 u_drops[8];        /* where a cloud is, and how far its ripple has come, 0 to 1 */
 out vec4 o;
 /* the slope of the water: three long, slow swells, and round each cloud just reached one soft ring that runs out and fades */
@@ -946,7 +932,6 @@ vec3 slope() {
   return g;
 }
 void main() {
-  if (u_points > 0.0) { vec2 q = gl_PointCoord * 2.0 - 1.0; o = vec4(0.0, 0.0, 0.0, v_light * max(0.0, 1.0 - dot(q, q))); return; }
   vec3 up = normalize(v_up), g = slope(); g -= dot(g, up) * up;
   vec3 n = normalize(up - g), eye = normalize(v_eye), sun = normalize(vec3(-0.2, -u_turn.w, u_turn.z + 0.04));
   n = vec3(n.x * u_turn.x - n.y * u_turn.y, n.x * u_turn.y + n.y * u_turn.x, n.z);
@@ -963,7 +948,7 @@ void main() {
     vec3 N = normalize(v_up); N = vec3(N.x * u_turn.x - N.y * u_turn.y, N.x * u_turn.y + N.y * u_turn.x, N.z);
     float f = dot(N, eye);
     if (f < 0.0) discard;
-    float edge = 1.0 - f, ring = pow(edge, u_bubble > 0.5 ? 7.0 : 12.0), strong = min(1.0, v_light * 20.0);
+    float edge = 1.0 - f, ring = pow(edge, u_bubble > 0.5 ? 7.0 : 12.0), strong = min(1.0, v_light * 4.5);
     vec2 rim = vec2(N.x, N.y * u_turn.z - N.z * u_turn.w), bend = strong * (-70.0 * u_fine * tilt + (u_bubble > 0.5 ? -1.0 : 1.0) * 14.0 * u_fine * pow(edge, 2.5) * rim);
     float tint = u_bubble > 0.5 ? 0.0 : 0.5 * mirror, light = u_bubble > 0.5 ? 2.2 * ring + 0.6 * lane : 1.2 * ring + 2.0 * lane;
     if (u_day > 0.5) { tint = u_bubble > 0.5 ? 1.3 * ring : (tint + 1.2 * ring) * (1.0 - 0.9 * min(1.0, 1.6 * lane)); light = 0.0; }
@@ -971,19 +956,13 @@ void main() {
     return;
   }
   if (u_day > 0.5) { sheen = max(0.0, 0.5 * mirror * (1.0 - 0.9 * min(1.0, 1.6 * lane))); light = 0.0; }
-  o = vec4(-70.0 * u_fine * tilt * min(1.0, v_light * 20.0), v_light * vec2(sheen * back, light));
-}`], ["u_turn", "u_deep", "u_c", "u_mid", "u_size", "u_o", "u_view", "u_k", "u_time", "u_alpha", "u_points", "u_fine", "u_day", "u_bubble", "u_drops"]);
+  o = vec4(-70.0 * u_fine * tilt * min(1.0, v_light * 4.5), v_light * vec2(sheen * back, light));
+}`], ["u_turn", "u_deep", "u_c", "u_mid", "u_size", "u_o", "u_view", "u_k", "u_time", "u_alpha", "u_fine", "u_day", "u_bubble", "u_drops"]);
   /* a net of triangles: rings round the middle of the sheet, or circles of latitude of the shell */
   const RINGS = 90, SPOKES = 180, surfaces = [0, 1].map((shell) => {
     const q = [], v = gl.createVertexArray(), at = (i, j) => { const u = i / RINGS, a = (j * 2 * Math.PI) / SPOKES, r = shell ? Math.sin(u * Math.PI) : u; q.push(r * Math.cos(a), r * Math.sin(a), shell ? Math.cos(u * Math.PI) : 0); };
     for (let i = 0; i < RINGS; i++) for (let j = 0; j < SPOKES; j++) { at(i, j); at(i + 1, j); at(i, j + 1); at(i, j + 1); at(i + 1, j); at(i + 1, j + 1); }
     gl.bindVertexArray(v); buffer(new Float32Array(q)); attrib(water.prog, "a_q", 3, gl.FLOAT, false, 0, 0);
-    return v;
-  });
-  const LIGHTS = 3600, lightsOn = [0, 1].map((shell) => {
-    const q = new Float32Array(3 * LIGHTS), v = gl.createVertexArray();
-    for (let i = 0; i < LIGHTS; i++) { const u = (((i + 1) * 0.7548776662) % 1), z = shell ? 1 - 2 * u : 0, r = shell ? Math.sqrt(1 - z * z) : Math.sqrt(u), a = 2 * Math.PI * (((i + 1) * 0.5698402910 + 0.09 * Math.sin(i * 12.9898)) % 1); q.set([r * Math.cos(a), r * Math.sin(a), z], 3 * i); }
-    gl.bindVertexArray(v); buffer(q); attrib(water.prog, "a_q", 3, gl.FLOAT, false, 0, 0);
     return v;
   });
   function drawSea() {
@@ -1002,12 +981,9 @@ void main() {
     gl.uniform1f(u.u_k, cam.k * dpr); gl.uniform1f(u.u_time, clock); gl.uniform1f(u.u_alpha, strength); gl.uniform1f(u.u_bubble, bubble ? 1 : 0);
     const drops = new Float32Array(32);
     justReached().slice(-8).forEach(([g, a], i) => drops.set([...form.C[g], a], 4 * i));
-    gl.uniform4fv(u.u_drops, drops); gl.uniform1f(u.u_points, 0);
+    gl.uniform4fv(u.u_drops, drops);
     gl.drawArrays(gl.TRIANGLES, 0, 6 * RINGS * SPOKES);
-    if (round) { gl.enable(gl.BLEND); return true; }
-    gl.bindVertexArray(lightsOn[round ? 1 : 0]);
-    gl.uniform1f(u.u_points, 1.25 * dpr); gl.uniform1f(u.u_alpha, m * (sel >= 0 || rank ? 0.35 : 1) * (LOOK.day ? 0.45 : 0.55) * (round ? 0.7 : 1));
-    gl.drawArrays(gl.POINTS, 0, LIGHTS);
+    if (round) gl.enable(gl.BLEND);
     return true;
   }
   const strongest = meta.links.length ? meta.links[0].count : 1;
@@ -1095,7 +1071,7 @@ void main() {
     gl.uniform4f(u.u_turn, Math.cos(cam.yaw), Math.sin(cam.yaw), Math.cos(cam.tilt), Math.sin(cam.tilt));
     gl.uniform4f(u.u_deep, cam.cz, away() * dpr, cam.mix, sea >= 1 ? 9 : sea);
     gl.uniform1f(u.u_change, recolour.value);
-    gl.uniform4f(u.u_flood, flooded(), clock, still() ? 0 : 1.8 * dpr, still() ? 0 : LOOK.day ? 0.6 : 0.9); gl.uniform1f(u.u_cell, 75 * dpr);
+    gl.uniform4f(u.u_flood, flooded(), clock, still() ? 0 : 1.8 * dpr * left(), still() ? 0 : (LOOK.day ? 0.6 : 0.9) * left()); gl.uniform1f(u.u_cell, 75 * dpr);
   }
   function drawPoints() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, skyFrame);
@@ -1274,7 +1250,7 @@ void main() {
         if (!free(x - 2, y - 7, w + 4, 14)) continue;
         ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(x < sx ? x + w + 3 : x - 3, y);
         ctx.lineWidth = 0.7; ctx.strokeStyle = cssColor(hex(LOOK.sub), 0.5); ctx.stroke();
-        text(s, x, y, font, cssColor(hex(LOOK.title), !rank && sea < 1 && wet(whenOf(data.galaxy[r])) < 1 ? 0.45 : 1), "left");
+        text(s, x, y, font, cssColor(hex(LOOK.title), rank ? 1 : 0.45 + 0.55 * lit(whenOf(data.galaxy[r]))), "left");
         break;
       }
     }
@@ -1321,7 +1297,7 @@ void main() {
         const spot = [...spots.slice(0, small() < 0.99 ? 1 : isCentre(g) && near < 60 ? 2 : 16).filter(clear), ...(near > 160 || i === focus ? [...spots, [sx, mid]] : [])].find(([x, y]) => free(x - w / 2, y - h - 1, w, h));
         if (!spot) return;
         const [tx, sy] = spot;
-        lines.forEach((s, k) => text(s, tx, sy - h + (k + 0.5) * (px + 2), font, cssColor(style.color, (wet(whenOf(i)) < 1 ? 0.32 : 1) * (dim && g.project && !dim.has(i) ? 0.4 : 1) * (rank ? 0.5 : 1) * (g.project ? 0.95 : 0.35 + 0.6 * data.level[i]))));
+        lines.forEach((s, k) => text(s, tx, sy - h + (k + 0.5) * (px + 2), font, cssColor(style.color, (0.32 + 0.68 * lit(whenOf(i))) * (dim && g.project && !dim.has(i) ? 0.4 : 1) * (rank ? 0.5 : 1) * (g.project ? 0.95 : 0.35 + 0.6 * data.level[i]))));
       });
     /* modules: the ones big enough on screen to be worth a name, broadest first */
     const cand = [];

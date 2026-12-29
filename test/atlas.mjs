@@ -611,11 +611,11 @@ try {
     map.setDeep(false, 0); window.atlas.choose({ shape: 'sea' }); await sleep(300);
     const out = [words()]; button().click(); await sleep(800); out.push(+range.value, words());
     button().click(); await wait(); out.push(words()); const paused = +range.value; await sleep(300); out.push(+range.value === paused);
-    await set(1); await sleep(200); out.push(words(), map.water.seen); await sleep(600); out.push(map.water.seen); await sleep(2200); out.push(map.water.seen, map.water.at);
-    [...document.querySelectorAll('.at-rise')].find((e) => e.textContent === 'Lower the sea').click(); await sleep(5000); out.push(words(), +range.value);
+    await set(1); await sleep(200); out.push(words(), map.water.seen); await sleep(600); out.push(map.water.seen); await sleep(2800); out.push(map.water.seen, map.water.at);
+    [...document.querySelectorAll('.at-rise')].find((e) => e.textContent === 'Lower the sea').click(); await sleep(6500); out.push(words(), +range.value);
     window.atlas.choose({ shape: 'river' }); await sleep(300); out.push(words()); return out;`);
   check("the sea rises by its button, pauses, and goes on", rose[0] === "Let the sea rise" && rose[1] > 0 && rose[1] < 0.3 && rose[2] === "Pause" && rose[3] === "Continue / Lower the sea" && rose[4], JSON.stringify(rose.slice(0, 5)));
-  /* the surface fades over 2.6 s: two looks during the fade see it going, and the last sees it gone, at the top. A slow
+  /* the surface fades over 3.2 s: two looks during the fade see it going, and the last sees it gone, at the top. A slow
      computer looks later, so the check asks only that it fades gradually, not how far it is at a given time */
   check("risen, it stays, and its surface fades where it is", rose[5] === "Lower the sea" && rose[6] <= 1 && rose[6] > rose[7] && rose[7] > 0 && rose[8] === 0 && rose[9] === 1, JSON.stringify(rose.slice(5, 10)));
   check("lowered, it goes back to its rest", rose[10] === "Let the sea rise" && rose[11] === 1, JSON.stringify(rose.slice(10, 12)));
